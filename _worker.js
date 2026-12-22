@@ -60,13 +60,15 @@ export default {
     try {
       // 路由处理
       if (path === '/' || path === '/index.html') {
-        // HTML 外壳不含用户数据：带 ETag 协商缓存，重复访问只回 304，
-        // 不再每次传输整页；no-cache 保证部署新版后立即校验更新。
+        // HTML 外壳不含用户数据：浏览器缓存 5 分钟、过期后先用旧版
+        // 后台再校验（stale-while-revalidate），重复访问基本秒开；
+        // 同时带 ETag，校验时可只回 304。部署新版最多延迟几分钟可见，
+        // 强制刷新可立即拿到新版。
         const html = getHTML5();
         const etag = await getHTMLETag(html);
         const cacheHeaders = {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-cache',
+          'Cache-Control': 'private, max-age=300, stale-while-revalidate=604800',
           'ETag': etag,
           ...corsHeaders
         };
