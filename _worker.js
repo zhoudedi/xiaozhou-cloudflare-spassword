@@ -60,9 +60,20 @@ export default {
     try {
       // 路由处理
       if (path === '/' || path === '/index.html') {
-        return new Response(getHTML5(), {
-          headers: { 'Content-Type': 'text/html', ...corsHeaders }
-        });
+        // HTML 外壳不含用户数据：带 ETag 协商缓存，重复访问只回 304，
+        // 不再每次传输整页；no-cache 保证部署新版后立即校验更新。
+        const html = getHTML5();
+        const etag = await getHTMLETag(html);
+        const cacheHeaders = {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'ETag': etag,
+          ...corsHeaders
+        };
+        if (request.headers.get('If-None-Match') === etag) {
+          return new Response(null, { status: 304, headers: cacheHeaders });
+        }
+        return new Response(html, { headers: cacheHeaders });
       }
       
       if (path === '/api/oauth/login') {
@@ -2689,16 +2700,31 @@ function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).substr(2);
 }
 
+// HTML 外壳与 ETag 只构建一次并缓存在模块变量里，避免每次请求重拼整页
+let cachedHTML = null;
+let cachedHTMLETag = null;
+async function getHTMLETag(html) {
+  if (!cachedHTMLETag) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(html));
+    cachedHTMLETag = '"' + Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32) + '"';
+  }
+  return cachedHTMLETag;
+}
+
 // HTML5界面 - 修正版本，添加分类管理功能，优化编辑功能
 function getHTML5() {
-  return `<!DOCTYPE html>
+  if (cachedHTML) return cachedHTML;
+  cachedHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>🔐 密码管理器 Pro</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔐</text></svg>">
-    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
+    <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+    <link rel="preload" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" as="style" onload="this.onload=null;this.rel='stylesheet'">
+    <noscript><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet"></noscript>
 
     <style>
         :root {
@@ -5952,4 +5978,5 @@ function getHTML5() {
     </script>
 </body>
 </html>`;
+  return cachedHTML;
 }
