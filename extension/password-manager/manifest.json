@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "智能密码管理助手 Pro",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "自动检测和填充密码，支持多账户切换、密码变更检测和历史记录管理",
   "permissions": [
     "storage",

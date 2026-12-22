@@ -136,22 +136,24 @@ class PasswordManagerBackground {
     }
 
     updateBadge(tabId, count) {
+        // 标签页可能已关闭，setBadge* 返回的 Promise 拒绝时静默忽略，
+        // 否则会报 Uncaught (in promise) Error: No tab with id: ...
         chrome.action.setBadgeText({
             text: count > 9 ? '9+' : count.toString(),
             tabId: tabId
-        });
-        
+        }).catch(() => {});
+
         chrome.action.setBadgeBackgroundColor({
             color: count > 0 ? '#10b981' : '#6b7280',
             tabId: tabId
-        });
+        }).catch(() => {});
     }
 
     clearBadge(tabId) {
         chrome.action.setBadgeText({
             text: '',
             tabId: tabId
-        });
+        }).catch(() => {});
     }
 
     async handleMessage(request, sender, sendResponse) {

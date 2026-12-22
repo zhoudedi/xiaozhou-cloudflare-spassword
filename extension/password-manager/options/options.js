@@ -340,7 +340,7 @@ class PasswordManagerOptions {
         try {
             const data = await chrome.storage.sync.get();
             const exportData = {
-                version: '2.2.0',
+                version: '2.2.1',
                 timestamp: new Date().toISOString(),
                 data: data
             };
