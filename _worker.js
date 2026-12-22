@@ -117,6 +117,11 @@ export default {
         return handleWebDAV(request, env, corsHeaders);
       }
       
+      // 已有重复记录清理API（只合并账号密码类型，秘钥集合不自动删除）
+      if (path === '/api/dedupe-passwords') {
+        return handleDedupePasswords(request, env, corsHeaders);
+      }
+
       // 登录检测和保存API
       if (path === '/api/detect-login') {
         return handleDetectLogin(request, env, corsHeaders);
@@ -988,13 +993,13 @@ async function handlePasswords(request, env, corsHeaders) {
                 const passwordData = JSON.parse(data);
                 const masked = {
                   ...passwordData,
-                  password: '••••••••'
+                  password: passwordData.password ? '••••••••' : ''
                 };
                 // 二开：秘钥类型条目的每个 value 也做脱敏（保持 label 可见）
                 if (Array.isArray(passwordData.secrets)) {
                   masked.secrets = passwordData.secrets.map(s => ({
                     ...s,
-                    value: '••••••••'
+                    value: s.value ? '••••••••' : ''
                   }));
                 }
                 passwords.push(masked);
@@ -1076,84 +1081,101 @@ async function handlePasswords(request, env, corsHeaders) {
     case 'POST':
       try {
         const newPassword = await request.json();
-        
-        // 检查重复 - 修正版本：相同账号不同密码不保存为新账号
+        newPassword.entryType = newPassword.entryType === 'secret' ? 'secret' : 'password';
+        newPassword.siteName = String(newPassword.siteName || '').trim();
+        newPassword.username = String(newPassword.username || '').trim();
+        newPassword.url = String(newPassword.url || '').trim();
+        if (!newPassword.siteName && newPassword.url) {
+          newPassword.siteName = normalizeDomainFromUrl(newPassword.url);
+        }
+        if (newPassword.entryType === 'password' && (!newPassword.username || !newPassword.password)) {
+          return new Response(JSON.stringify({ error: '账号密码类型需要填写用户名和密码' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        if (newPassword.entryType === 'secret' && (!Array.isArray(newPassword.secrets) || newPassword.secrets.length === 0)) {
+          return new Response(JSON.stringify({ error: '秘钥集合至少需要一个秘钥条目' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        // 检查重复：同类型、同域名、同用户名只保留一条。
+        // 秘钥集合的用户名/密码可选；填了用户名时同样参与去重，没填则允许多条。
         const duplicateCheck = await checkForDuplicates(newPassword, userId, env, true);
         if (duplicateCheck.isDuplicate) {
-          if (duplicateCheck.isIdentical) {
-            return new Response(JSON.stringify({
-              error: '检测到完全相同的账户',
-              duplicate: true,
-              identical: true,
-              existing: duplicateCheck.existing,
-              message: '该账户已存在且密码相同：' + duplicateCheck.existing.siteName + ' - ' + duplicateCheck.existing.username
-            }), {
-              status: 409,
-              headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
-          } else if (duplicateCheck.passwordChanged) {
-            // 相同账号不同密码：不保存为新账号，而是返回更新提示
-            return new Response(JSON.stringify({
-              error: '检测到相同账号的密码变更',
-              duplicate: true,
-              passwordChanged: true,
-              existing: duplicateCheck.existing,
-              newPassword: newPassword.password,
-              message: '检测到相同账号的密码变更，是否更新现有账户的密码？',
-              updateAction: 'update_password',
-              shouldUpdate: true // 标记为应该更新而不是新建
-            }), {
-              status: 409,
-              headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
+          return new Response(JSON.stringify({
+            error: duplicateCheck.isIdentical ? '检测到完全相同的账户' : '检测到相同账号',
+            duplicate: true,
+            identical: !!duplicateCheck.isIdentical,
+            passwordChanged: !!duplicateCheck.passwordChanged,
+            existing: duplicateCheck.existing,
+            message: '该账户已存在：' + (duplicateCheck.existing.siteName || '') + ' - ' + (duplicateCheck.existing.username || '') + '，请编辑已有记录，不要重复新建'
+          }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+
+        // 幂等 ID：同一身份重复提交（并发、KV 列表最终一致扫不到刚写入的记录）
+        // 会落到同一个 KV key 覆盖，而不是生成多条随机 ID 记录。
+        newPassword.id = await deterministicEntryId(userId, newPassword);
+        const sameKeyData = await env.PASSWORD_KV.get(`password_${userId}_${newPassword.id}`);
+        if (sameKeyData) {
+          try {
+            const sameKeyEntry = JSON.parse(sameKeyData);
+            if (identityKeyFor(sameKeyEntry) === identityKeyFor(newPassword) && identityKeyFor(newPassword)) {
+              return new Response(JSON.stringify({
+                error: '检测到相同账号',
+                duplicate: true,
+                existing: publicExisting(sameKeyEntry),
+                message: '该账户已存在，请编辑已有记录，不要重复新建'
+              }), {
+                status: 409,
+                headers: { 'Content-Type': 'application/json', ...corsHeaders }
+              });
+            }
+            newPassword.id = generateId();
+          } catch (e) {
+            newPassword.id = generateId();
           }
         }
-        
-        newPassword.id = generateId();
         newPassword.userId = userId;
         newPassword.createdAt = new Date().toISOString();
         newPassword.updatedAt = newPassword.createdAt;
-        
-        // 自动提取域名作为网站名称
-        if (newPassword.url && !newPassword.siteName) {
-          try {
-            const urlObj = new URL(newPassword.url);
-            newPassword.siteName = urlObj.hostname.replace('www.', '');
-          } catch (e) {
-            // 忽略URL解析错误
-          }
-        }
-        
-        newPassword.password = await encryptPassword(newPassword.password, userId);
+        newPassword.password = newPassword.password
+          ? await encryptPassword(String(newPassword.password), userId)
+          : '';
         // 二开：秘钥类型条目的 value 逐个加密
         if (newPassword.entryType === 'secret' && Array.isArray(newPassword.secrets)) {
           newPassword.secrets = await encryptSecrets(newPassword.secrets, userId);
         }
-        
+
         await env.PASSWORD_KV.put(`password_${userId}_${newPassword.id}`, JSON.stringify(newPassword));
-        
+
         const responseData = {
           ...newPassword,
-          password: '••••••••',
+          password: newPassword.password ? '••••••••' : '',
           secrets: Array.isArray(newPassword.secrets)
-            ? newPassword.secrets.map(s => ({ ...s, value: '••••••••' }))
+            ? newPassword.secrets.map(s => ({ ...s, value: s.value ? '••••••••' : '' }))
             : undefined
         };
-        
+
         return new Response(JSON.stringify(responseData), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       } catch (error) {
         console.error('创建密码失败:', error);
-        return new Response(JSON.stringify({ 
+        return new Response(JSON.stringify({
           error: '创建密码失败',
-          message: error.message 
+          message: error.message
         }), {
           status: 500,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
-      
+
     case 'PUT':
       if (!id || id === 'passwords') {
         return new Response(JSON.stringify({ error: '缺少ID' }), {
@@ -1161,7 +1183,7 @@ async function handlePasswords(request, env, corsHeaders) {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
-      
+
       try {
         const existingPassword = await env.PASSWORD_KV.get(`password_${userId}_${id}`);
         if (!existingPassword) {
@@ -1170,23 +1192,52 @@ async function handlePasswords(request, env, corsHeaders) {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });
         }
-        
+
         const updateData = await request.json();
         const existingPasswordData = JSON.parse(existingPassword);
-        const updatedPassword = { ...existingPasswordData, ...updateData };
+        const updatedPassword = { ...existingPasswordData, ...updateData, id };
+        updatedPassword.entryType = updatedPassword.entryType === 'secret' ? 'secret' : 'password';
+        updatedPassword.username = String(updatedPassword.username || '').trim();
+        updatedPassword.url = String(updatedPassword.url || '').trim();
         updatedPassword.updatedAt = new Date().toISOString();
-        
-        // 如果密码发生变更，保存历史记录
-        if (updateData.password) {
-          const newEncryptedPassword = await encryptPassword(updateData.password, userId);
-          const oldDecryptedPassword = await decryptPassword(existingPasswordData.password, userId);
-          
-          if (oldDecryptedPassword !== updateData.password) {
-            // 保存历史记录
+        delete updatedPassword.clearPassword;
+
+        // 身份（类型+域名+用户名）被改动时，不允许改成与另一条记录相同；
+        // 身份没变时不拦截，避免已有重复记录连编辑都保存不了（先用一键清理合并）。
+        const oldIdentity = identityKeyFor(existingPasswordData);
+        const newIdentity = identityKeyFor(updatedPassword);
+        if (newIdentity && newIdentity !== oldIdentity) {
+          const duplicateCheck = await checkForDuplicates({ ...updatedPassword, id }, userId, env, false);
+          if (duplicateCheck.isDuplicate) {
+            return new Response(JSON.stringify({
+              error: '检测到相同账号',
+              duplicate: true,
+              existing: duplicateCheck.existing,
+              message: '该网站下已有相同用户名的记录，请不要重复保存'
+            }), {
+              status: 409,
+              headers: { 'Content-Type': 'application/json', ...corsHeaders }
+            });
+          }
+        }
+
+        // 密码：填了新值才更新；留空保持不变；clearPassword=true 才清空
+        // （秘钥集合的平台登录密码可选，允许清空）。
+        if (updateData.clearPassword) {
+          if (existingPasswordData.password) {
             await savePasswordHistory(existingPasswordData, userId, env);
           }
-          
-          updatedPassword.password = newEncryptedPassword;
+          updatedPassword.password = '';
+        } else if (updateData.password) {
+          const oldDecryptedPassword = existingPasswordData.password
+            ? await decryptPassword(existingPasswordData.password, userId)
+            : '';
+          if (oldDecryptedPassword !== updateData.password) {
+            await savePasswordHistory(existingPasswordData, userId, env);
+          }
+          updatedPassword.password = await encryptPassword(String(updateData.password), userId);
+        } else {
+          updatedPassword.password = existingPasswordData.password || '';
         }
 
         // 二开：秘钥类型条目处理——占位符表示保留原密文，新值则加密
@@ -1197,7 +1248,6 @@ async function handlePasswords(request, env, corsHeaders) {
           const processed = [];
           for (const s of updateData.secrets) {
             if (s.value === '••••••••' && s.id && oldById[s.id]) {
-              // 保持原密文不变
               processed.push({ ...oldById[s.id], label: s.label });
             } else {
               processed.push({
@@ -1209,31 +1259,31 @@ async function handlePasswords(request, env, corsHeaders) {
           }
           updatedPassword.secrets = processed;
         }
-        
+
         await env.PASSWORD_KV.put(`password_${userId}_${id}`, JSON.stringify(updatedPassword));
-        
+
         const updatedResponseData = {
           ...updatedPassword,
-          password: '••••••••',
+          password: updatedPassword.password ? '••••••••' : '',
           secrets: Array.isArray(updatedPassword.secrets)
-            ? updatedPassword.secrets.map(s => ({ ...s, value: '••••••••' }))
+            ? updatedPassword.secrets.map(s => ({ ...s, value: s.value ? '••••••••' : '' }))
             : undefined
         };
-        
+
         return new Response(JSON.stringify(updatedResponseData), {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       } catch (error) {
         console.error('更新密码失败:', error);
-        return new Response(JSON.stringify({ 
+        return new Response(JSON.stringify({
           error: '更新密码失败',
-          message: error.message 
+          message: error.message
         }), {
           status: 500,
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
       }
-      
+
     case 'DELETE':
       if (!id || id === 'passwords') {
         return new Response(JSON.stringify({ error: '缺少ID' }), {
@@ -1269,86 +1319,217 @@ async function handlePasswords(request, env, corsHeaders) {
   }
 }
 
-// 检查重复账户 - 修正版本：包括密码检查
-async function checkForDuplicates(newPassword, userId, env, checkPassword = false) {
-  if (!newPassword.url || !newPassword.username) {
+// ===== 账号身份规范化与去重 =====
+// 身份 = 记录类型 + 域名 + 用户名（小写）。自动保存与手动新建共用同一套规则。
+function normalizeDomainFromUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  try {
+    return new URL(raw).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+  } catch (e) {
+    return raw.toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split('/')[0]
+      .replace(/:\d+$/, '')
+      .replace(/\.$/, '')
+      .replace(/^www\./, '');
+  }
+}
+
+function normalizeUsername(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function entryTypeOf(entry) {
+  return entry && entry.entryType === 'secret' ? 'secret' : 'password';
+}
+
+function identityKeyFor(entry) {
+  const domain = normalizeDomainFromUrl(entry && (entry.url || entry.siteName));
+  const username = normalizeUsername(entry && entry.username);
+  if (!domain || !username) return '';
+  return entryTypeOf(entry) + '|' + domain + '|' + username;
+}
+
+// 同一身份生成同一个 ID。KV 是最终一致的：刚写入的记录短时间内可能扫不到，
+// 随机 ID 会让并发/重复提交各建一条；确定性 ID 让它们落到同一个 key 覆盖。
+async function deterministicEntryId(userId, entry) {
+  const key = identityKeyFor(entry);
+  if (!key) return generateId();
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(userId + '|' + key)
+  );
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return 'entry_' + hex.slice(0, 40);
+}
+
+async function listAllPasswordEntries(userId, env) {
+  const entries = [];
+  let cursor;
+  do {
+    const list = await env.PASSWORD_KV.list({
+      prefix: `password_${userId}_`,
+      ...(cursor ? { cursor } : {})
+    });
+    for (const key of list.keys) {
+      const data = await env.PASSWORD_KV.get(key.name);
+      if (!data) continue;
+      try { entries.push(JSON.parse(data)); } catch (e) { /* 跳过损坏记录 */ }
+    }
+    cursor = list.list_complete ? undefined : list.cursor;
+  } while (cursor);
+  return entries;
+}
+
+// 对外返回已有记录时不带真实密码/秘钥值（扩展只需要 id 与站点信息）。
+function publicExisting(entry) {
+  if (!entry) return entry;
+  const copy = { ...entry, password: entry.password ? '••••••••' : '' };
+  if (Array.isArray(entry.secrets)) {
+    copy.secrets = entry.secrets.map(s => ({ ...s, value: s.value ? '••••••••' : '' }));
+  }
+  return copy;
+}
+
+function byNewest(a, b) {
+  return new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0);
+}
+
+// 检查重复账户。已有重复条时扫描全部候选：优先密码完全相同的一条，其次更新时间最新的一条，
+// 不再只看扫到的第一条（第一条可能是旧密码/半截密码，会误判为密码变更）。
+// options.includeSecret=true 时，带用户名的秘钥集合也算同一账号（自动保存/填充场景）；
+// 手动新建默认只与同类型比较，允许同平台另建秘钥集合保存平台登录信息。
+async function checkForDuplicates(newPassword, userId, env, checkPassword = false, options = {}) {
+  const domain = normalizeDomainFromUrl(newPassword && (newPassword.url || newPassword.siteName));
+  const username = normalizeUsername(newPassword && newPassword.username);
+  if (!domain || !username) {
     return { isDuplicate: false };
   }
 
   try {
-    const newUrl = new URL(newPassword.url);
-    const newDomain = newUrl.hostname.replace('www.', '').toLowerCase();
-    const newUsername = newPassword.username.toLowerCase().trim();
+    const entries = await listAllPasswordEntries(userId, env);
+    const candidates = entries.filter(existing => {
+      if (newPassword.id && existing.id === newPassword.id) return false;
+      if (!options.includeSecret && entryTypeOf(existing) !== entryTypeOf(newPassword)) return false;
+      return normalizeDomainFromUrl(existing.url || existing.siteName) === domain &&
+             normalizeUsername(existing.username) === username;
+    });
 
-    const list = await env.PASSWORD_KV.list({ prefix: `password_${userId}_` });
+    if (candidates.length === 0) {
+      return { isDuplicate: false };
+    }
+    candidates.sort(byNewest);
 
-    for (const key of list.keys) {
-      const data = await env.PASSWORD_KV.get(key.name);
-      if (data) {
-        const existingPassword = JSON.parse(data);
-        
-        // 跳过正在编辑的同一条记录
-        if (newPassword.id && existingPassword.id === newPassword.id) {
-          continue;
-        }
-        
-        if (existingPassword.url && existingPassword.username) {
-          try {
-            const existingUrl = new URL(existingPassword.url);
-            const existingDomain = existingUrl.hostname.replace('www.', '').toLowerCase();
-            const existingUsername = existingPassword.username.toLowerCase().trim();
-            
-            // 检查域名和用户名是否完全匹配
-            if (existingDomain === newDomain && existingUsername === newUsername) {
-              // 如果需要检查密码，则解密比较
-              if (checkPassword && newPassword.password) {
-                const existingDecryptedPassword = await decryptPassword(existingPassword.password, userId);
-                if (existingDecryptedPassword === newPassword.password) {
-                  // 完全相同的账户（URL+用户名+密码）
-                  return {
-                    isDuplicate: true,
-                    isIdentical: true,
-                    existing: {
-                      ...existingPassword,
-                      password: existingDecryptedPassword
-                    }
-                  };
-                } else {
-                  // 相同网站和用户名，但密码不同
-                  return {
-                    isDuplicate: true,
-                    isIdentical: false,
-                    passwordChanged: true,
-                    existing: {
-                      ...existingPassword,
-                      password: existingDecryptedPassword
-                    }
-                  };
-                }
-              } else {
-                // 不检查密码时，只要URL和用户名匹配就算重复
-                return {
-                  isDuplicate: true,
-                  existing: {
-                    ...existingPassword,
-                    password: '••••••••' // 不返回真实密码
-                  }
-                };
-              }
-            }
-          } catch (e) {
-            // URL解析失败，跳过此条记录
-            continue;
-          }
+    if (checkPassword && newPassword.password) {
+      for (const candidate of candidates) {
+        const existingPassword = candidate.password
+          ? await decryptPassword(candidate.password, userId)
+          : '';
+        if (existingPassword === newPassword.password) {
+          return {
+            isDuplicate: true,
+            isIdentical: true,
+            duplicateCount: candidates.length,
+            existing: publicExisting(candidate)
+          };
         }
       }
+      return {
+        isDuplicate: true,
+        isIdentical: false,
+        passwordChanged: true,
+        duplicateCount: candidates.length,
+        existing: publicExisting(candidates[0])
+      };
     }
 
-    return { isDuplicate: false };
+    return {
+      isDuplicate: true,
+      duplicateCount: candidates.length,
+      existing: publicExisting(candidates[0])
+    };
   } catch (error) {
     console.error('检查重复时出错:', error);
     return { isDuplicate: false };
   }
+}
+
+// 一键清理已有重复记录：只合并账号密码类型（同域名+同用户名保留更新时间最新的一条），
+// 秘钥集合可能各存不同秘钥，永不自动删除，只报告组数。支持 dryRun 预览。
+async function handleDedupePasswords(request, env, corsHeaders) {
+  const session = await verifySession(request, env);
+  if (!session) {
+    return new Response(JSON.stringify({ error: '未授权' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
+    });
+  }
+  if (request.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed' }), {
+      status: 405,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
+    });
+  }
+
+  let dryRun = false;
+  try {
+    const body = await request.json();
+    dryRun = !!(body && body.dryRun);
+  } catch (e) { /* 无 body 按正式清理处理 */ }
+
+  const userId = session.userId;
+  const entries = await listAllPasswordEntries(userId, env);
+  const groups = new Map();
+  let secretDuplicateGroups = 0;
+  const secretGroups = new Map();
+
+  for (const entry of entries) {
+    const key = identityKeyFor(entry);
+    if (!key) continue;
+    const map = entryTypeOf(entry) === 'secret' ? secretGroups : groups;
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(entry);
+  }
+  for (const list of secretGroups.values()) {
+    if (list.length > 1) secretDuplicateGroups++;
+  }
+
+  const report = [];
+  let removed = 0;
+  for (const list of groups.values()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort(byNewest);
+    const kept = sorted[0];
+    const duplicates = sorted.slice(1);
+    report.push({
+      siteName: kept.siteName || normalizeDomainFromUrl(kept.url),
+      username: kept.username,
+      domain: normalizeDomainFromUrl(kept.url || kept.siteName),
+      keptId: kept.id,
+      removedIds: duplicates.map(d => d.id)
+    });
+    if (!dryRun) {
+      for (const dup of duplicates) {
+        await env.PASSWORD_KV.delete(`password_${userId}_${dup.id}`);
+        await env.PASSWORD_KV.delete(`password_history_${userId}_${dup.id}`);
+      }
+    }
+    removed += duplicates.length;
+  }
+
+  return new Response(JSON.stringify({
+    success: true,
+    dryRun,
+    removed,
+    groups: report,
+    secretDuplicateGroups,
+    message: dryRun
+      ? `预览：将合并 ${report.length} 组重复账号，删除 ${removed} 条多余记录（秘钥集合不自动删除）`
+      : `已合并 ${report.length} 组重复账号，删除 ${removed} 条多余记录，每组保留更新时间最新的一条`
+  }), {
+    headers: { 'Content-Type': 'application/json', ...corsHeaders }
+  });
 }
 
 // 账户去重检查API
@@ -1362,10 +1543,7 @@ async function handleCheckDuplicate(request, env, corsHeaders) {
   }
 
   const data = await request.json();
-  const userId = session.userId;
-
-  const duplicateCheck = await checkForDuplicates(data, userId, env, true);
-
+  const duplicateCheck = await checkForDuplicates(data, session.userId, env, true);
   return new Response(JSON.stringify(duplicateCheck), {
     headers: { 'Content-Type': 'application/json', ...corsHeaders }
   });
@@ -1382,10 +1560,15 @@ async function handleUpdateExistingPassword(request, env, corsHeaders) {
   }
 
   const { passwordId, newPassword } = await request.json();
+  if (!passwordId || !newPassword) {
+    return new Response(JSON.stringify({ error: '缺少 passwordId 或 newPassword' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
+    });
+  }
   const userId = session.userId;
 
   try {
-    // 获取现有密码
     const existingPasswordData = await env.PASSWORD_KV.get(`password_${userId}_${passwordId}`);
     if (!existingPasswordData) {
       return new Response(JSON.stringify({ error: '密码不存在' }), {
@@ -1395,31 +1578,43 @@ async function handleUpdateExistingPassword(request, env, corsHeaders) {
     }
 
     const existingPassword = JSON.parse(existingPasswordData);
+    const oldPassword = existingPassword.password
+      ? await decryptPassword(existingPassword.password, userId)
+      : '';
+    if (oldPassword === newPassword) {
+      return new Response(JSON.stringify({
+        success: true,
+        unchanged: true,
+        message: '密码未变化，无需更新'
+      }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
 
-    // 保存历史记录
-    await savePasswordHistory(existingPassword, userId, env);
+    if (existingPassword.password) {
+      await savePasswordHistory(existingPassword, userId, env);
+    }
 
-    // 更新密码
     const updatedPassword = {
       ...existingPassword,
-      password: await encryptPassword(newPassword, userId),
+      password: await encryptPassword(String(newPassword), userId),
       updatedAt: new Date().toISOString(),
       updatedReason: 'password_change_detected'
     };
 
     await env.PASSWORD_KV.put(`password_${userId}_${passwordId}`, JSON.stringify(updatedPassword));
 
-    return new Response(JSON.stringify({ 
-      success: true, 
-      message: '密码已更新，旧密码已保存到历史记录' 
+    return new Response(JSON.stringify({
+      success: true,
+      message: '密码已更新，旧密码已保存到历史记录'
     }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
   } catch (error) {
     console.error('更新密码失败:', error);
-    return new Response(JSON.stringify({ 
+    return new Response(JSON.stringify({
       error: '更新密码失败',
-      message: error.message 
+      message: error.message
     }), {
       status: 500,
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
@@ -1452,7 +1647,7 @@ async function getActualPassword(request, env, corsHeaders) {
     }
 
     const passwordData = JSON.parse(password);
-    const decryptedPassword = await decryptPassword(passwordData.password, userId);
+    const decryptedPassword = passwordData.password ? await decryptPassword(passwordData.password, userId) : '';
     // 二开：返回解密后的秘钥条目
     const decryptedSecrets = Array.isArray(passwordData.secrets)
       ? await decryptSecrets(passwordData.secrets, userId)
@@ -1613,14 +1808,17 @@ async function handleEncryptedExport(request, env, corsHeaders) {
     const data = await env.PASSWORD_KV.get(key.name);
     if (data) {
       const passwordData = JSON.parse(data);
-      passwordData.password = await decryptPassword(passwordData.password, userId);
+      passwordData.password = passwordData.password ? await decryptPassword(passwordData.password, userId) : '';
+      if (Array.isArray(passwordData.secrets)) {
+        passwordData.secrets = await decryptSecrets(passwordData.secrets, userId);
+      }
       passwords.push(passwordData);
     }
   }
 
   const exportData = {
     exportDate: new Date().toISOString(),
-    version: '1.0',
+    version: '1.1',
     encrypted: true,
     passwords: passwords
   };
@@ -1667,18 +1865,28 @@ async function handleEncryptedImport(request, env, corsHeaders) {
     let imported = 0;
     let errors = 0;
 
+    let duplicates = 0;
     for (const passwordData of importData.passwords || []) {
       try {
+        const duplicateCheck = await checkForDuplicates(passwordData, userId, env, true);
+        if (duplicateCheck.isDuplicate && duplicateCheck.isIdentical) {
+          duplicates++;
+          continue;
+        }
         const newPassword = {
           ...passwordData,
-          id: generateId(),
+          entryType: entryTypeOf(passwordData),
+          id: await deterministicEntryId(userId, passwordData),
           userId: userId,
           importedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         };
-        
-        newPassword.password = await encryptPassword(passwordData.password, userId);
-        
+        newPassword.password = passwordData.password
+          ? await encryptPassword(String(passwordData.password), userId)
+          : '';
+        if (Array.isArray(passwordData.secrets) && importData.version !== '1.0') {
+          newPassword.secrets = await encryptSecrets(passwordData.secrets, userId);
+        }
         await env.PASSWORD_KV.put(`password_${userId}_${newPassword.id}`, JSON.stringify(newPassword));
         imported++;
       } catch (error) {
@@ -1686,7 +1894,7 @@ async function handleEncryptedImport(request, env, corsHeaders) {
       }
     }
 
-    return new Response(JSON.stringify({ imported, errors }), {
+    return new Response(JSON.stringify({ imported, errors, duplicates }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
   } catch (error) {
@@ -1856,7 +2064,7 @@ async function handleWebDAVBackup(request, env, corsHeaders, session) {
 
     const backupData = {
       backupDate: new Date().toISOString(),
-      version: '1.0',
+      version: '1.1',
       encrypted: true,
       user: session.username,
       passwords: passwords
@@ -1963,14 +2171,19 @@ async function handleWebDAVRestore(request, env, corsHeaders, session) {
         
         const newPassword = {
           ...passwordData,
-          id: generateId(),
+          entryType: entryTypeOf(passwordData),
+          id: await deterministicEntryId(userId, passwordData),
           userId: userId,
           restoredAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         };
-        
-        newPassword.password = await encryptPassword(passwordData.password, userId);
-        
+
+        newPassword.password = passwordData.password
+          ? await encryptPassword(String(passwordData.password), userId)
+          : '';
+        if (Array.isArray(passwordData.secrets) && backupData.version !== '1.0') {
+          newPassword.secrets = await encryptSecrets(passwordData.secrets, userId);
+        }
         await env.PASSWORD_KV.put(`password_${userId}_${newPassword.id}`, JSON.stringify(newPassword));
         imported++;
       } catch (error) {
@@ -2104,7 +2317,9 @@ async function handleWebDAVList(request, env, corsHeaders, session) {
   }
 }
 
-// 登录检测API - 修正版本，智能处理重复和密码变更
+// 登录检测API：自动保存入口。
+// checkOnly/preCheck/dryRun=true 时只检查不落库——客户端在输入过程中的预检查
+// 绝不能把半截密码存进去。正式保存用确定性 ID，重复/并发提交只会落到同一条。
 async function handleDetectLogin(request, env, corsHeaders) {
   const session = await verifySession(request, env);
   if (!session) {
@@ -2114,69 +2329,116 @@ async function handleDetectLogin(request, env, corsHeaders) {
     });
   }
 
-  const { url, username, password } = await request.json();
+  const body = await request.json();
+  const url = String(body.url || '').trim();
+  const username = String(body.username || '').trim();
+  const password = body.password;
+  const checkOnly = !!(body.checkOnly || body.preCheck || body.dryRun);
+  const domain = normalizeDomainFromUrl(url);
+  if (!domain || !username || !password) {
+    return new Response(JSON.stringify({ error: '缺少 url、username 或 password' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
+    });
+  }
 
   try {
-    const urlObj = new URL(url);
-    const domain = urlObj.hostname.replace('www.', '');
     const userId = session.userId;
+    // 带用户名的秘钥集合也算该平台的已有账号，避免另建一条账号密码记录。
+    const duplicateCheck = await checkForDuplicates(
+      { url, username, password }, userId, env, true, { includeSecret: true }
+    );
 
-    // 检查是否已存在该域名和用户名的密码（包括密码检查）
-    const duplicateCheck = await checkForDuplicates({ url, username, password }, userId, env, true);
+    if (duplicateCheck.isDuplicate && duplicateCheck.isIdentical) {
+      return new Response(JSON.stringify({
+        exists: true,
+        identical: true,
+        saved: false,
+        existing: duplicateCheck.existing,
+        password: duplicateCheck.existing,
+        message: '账户已存在且密码相同'
+      }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    if (duplicateCheck.isDuplicate && duplicateCheck.passwordChanged) {
+      return new Response(JSON.stringify({
+        exists: true,
+        passwordChanged: true,
+        saved: false,
+        existing: duplicateCheck.existing,
+        message: '检测到相同账号的密码变更，是否更新现有账户的密码？',
+        updateAction: 'update_password',
+        shouldUpdate: true
+      }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
+    if (checkOnly) {
+      return new Response(JSON.stringify({
+        exists: false,
+        saved: false,
+        wouldSave: true,
+        message: '新账户，确认登录成功后保存'
+      }), {
+        headers: { 'Content-Type': 'application/json', ...corsHeaders }
+      });
+    }
 
-    if (duplicateCheck.isDuplicate) {
-      if (duplicateCheck.isIdentical) {
-        // 完全相同的账户，不保存
-        return new Response(JSON.stringify({ 
-          exists: true,
-          identical: true,
-          password: duplicateCheck.existing,
-          message: '账户已存在且密码相同：' + duplicateCheck.existing.siteName + ' - ' + duplicateCheck.existing.username
-        }), {
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-      } else if (duplicateCheck.passwordChanged) {
-        // 相同网站和用户名，但密码不同 - 询问是否更新，不保存为新账号
-        return new Response(JSON.stringify({ 
-          exists: true,
-          passwordChanged: true,
-          existing: duplicateCheck.existing,
-          newPassword: password,
-          message: '检测到相同账号的密码变更，是否更新现有账户的密码？',
-          updateAction: 'update_password',
-          shouldUpdate: true // 标记为应该更新而不是新建
-        }), {
-          status: 200, // 不是错误，而是需要用户确认
-          headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
+    const entry = { entryType: 'password', url, username };
+    let id = await deterministicEntryId(userId, entry);
+    const sameKeyData = await env.PASSWORD_KV.get(`password_${userId}_${id}`);
+    if (sameKeyData) {
+      // KV 列表还没扫到刚写入的记录时，直接按确定性 key 兜底判断。
+      try {
+        const sameKeyEntry = JSON.parse(sameKeyData);
+        if (identityKeyFor(sameKeyEntry) === identityKeyFor(entry)) {
+          const existingPassword = sameKeyEntry.password
+            ? await decryptPassword(sameKeyEntry.password, userId)
+            : '';
+          const identical = existingPassword === password;
+          return new Response(JSON.stringify({
+            exists: true,
+            identical,
+            passwordChanged: !identical,
+            saved: false,
+            shouldUpdate: !identical,
+            existing: publicExisting(sameKeyEntry),
+            message: identical ? '账户已存在且密码相同' : '检测到相同账号的密码变更，是否更新现有账户的密码？'
+          }), {
+            headers: { 'Content-Type': 'application/json', ...corsHeaders }
+          });
+        }
+        id = generateId();
+      } catch (e) {
+        id = generateId();
       }
     }
 
-    // 如果不存在重复，创建新的密码条目
+    const now = new Date().toISOString();
     const newPassword = {
-      id: generateId(),
-      userId: userId,
+      id,
+      userId,
+      entryType: 'password',
       siteName: domain,
-      username: username,
-      password: await encryptPassword(password, userId),
-      url: url,
+      username,
+      password: await encryptPassword(String(password), userId),
+      url,
       category: '自动保存',
       notes: '由浏览器扩展自动保存',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: now,
+      updatedAt: now
     };
+    await env.PASSWORD_KV.put(`password_${userId}_${id}`, JSON.stringify(newPassword));
 
-    await env.PASSWORD_KV.put(`password_${userId}_${newPassword.id}`, JSON.stringify(newPassword));
-
-    return new Response(JSON.stringify({ 
-      exists: false, 
+    return new Response(JSON.stringify({
+      exists: false,
       saved: true,
-      password: { ...newPassword, password: '••••••••' },
+      password: publicExisting(newPassword),
       message: '新账户已自动保存'
     }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
-
   } catch (error) {
     return new Response(JSON.stringify({
       error: `处理失败: ${error.message}`
@@ -2187,7 +2449,8 @@ async function handleDetectLogin(request, env, corsHeaders) {
   }
 }
 
-// 自动填充API - 改进版本，支持多账户选择
+// 自动填充API：同一账号只返回一条（已有重复时取最新），域名按边界匹配，
+// 带用户名+密码的秘钥集合也可以填充平台登录信息；纯秘钥集合不参与填充。
 async function handleAutoFill(request, env, corsHeaders) {
   const session = await verifySession(request, env);
   if (!session) {
@@ -2198,93 +2461,68 @@ async function handleAutoFill(request, env, corsHeaders) {
   }
 
   const { url } = await request.json();
+  const domain = normalizeDomainFromUrl(url);
+  if (!domain) {
+    return new Response(JSON.stringify({ error: '缺少 url', matches: [], total: 0 }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', ...corsHeaders }
+    });
+  }
 
   try {
-    const urlObj = new URL(url);
-    const domain = urlObj.hostname.replace('www.', '');
-
     const userId = session.userId;
-    const list = await env.PASSWORD_KV.list({ prefix: `password_${userId}_` });
-    const matches = [];
+    const entries = await listAllPasswordEntries(userId, env);
+    const byIdentity = new Map();
 
-    for (const key of list.keys) {
-      const data = await env.PASSWORD_KV.get(key.name);
-      if (data) {
-        const passwordData = JSON.parse(data);
-        
-        // 改进匹配逻辑：检查多种匹配方式
-        let isMatch = false;
-        let matchType = '';
-        let matchScore = 0;
-        
-        // 1. 检查完整URL匹配
-        if (passwordData.url) {
-          try {
-            const savedUrlObj = new URL(passwordData.url);
-            const savedDomain = savedUrlObj.hostname.replace('www.', '');
-            
-            // 精确域名匹配 (最高优先级)
-            if (savedDomain === domain) {
-              isMatch = true;
-              matchType = 'exact';
-              matchScore = 100;
-            }
-            // 子域名匹配
-            else if (domain.includes(savedDomain) || savedDomain.includes(domain)) {
-              isMatch = true;
-              matchType = 'subdomain';
-              matchScore = 80;
-            }
-          } catch (e) {
-            // URL解析失败，继续其他匹配方式
-          }
-        }
-        
-        // 2. 检查网站名称匹配
-        if (!isMatch && passwordData.siteName) {
-          const siteName = passwordData.siteName.toLowerCase();
-          const currentDomain = domain.toLowerCase();
-          
-          // 网站名称包含当前域名或当前域名包含网站名称
-          if (siteName.includes(currentDomain) || currentDomain.includes(siteName)) {
-            isMatch = true;
-            matchType = 'sitename';
-            matchScore = 60;
-          }
-        }
-        
-        if (isMatch) {
-          // 解密密码并返回
-          const decryptedPassword = await decryptPassword(passwordData.password, userId);
-          matches.push({
-            id: passwordData.id,
-            siteName: passwordData.siteName,
-            username: passwordData.username,
-            password: decryptedPassword,
-            url: passwordData.url,
-            category: passwordData.category,
-            notes: passwordData.notes,
-            matchType: matchType,
-            matchScore: matchScore,
-            createdAt: passwordData.createdAt,
-            updatedAt: passwordData.updatedAt
-          });
-        }
+    for (const passwordData of entries) {
+      if (!passwordData.username || !passwordData.password) continue;
+      const savedDomain = normalizeDomainFromUrl(passwordData.url);
+      let matchType = '';
+      let matchScore = 0;
+      if (savedDomain && savedDomain === domain) {
+        matchType = 'exact';
+        matchScore = 100;
+      } else if (savedDomain && (domain.endsWith('.' + savedDomain) || savedDomain.endsWith('.' + domain))) {
+        matchType = 'subdomain';
+        matchScore = 80;
+      } else if (!savedDomain && normalizeDomainFromUrl(passwordData.siteName) === domain) {
+        matchType = 'sitename';
+        matchScore = 60;
+      } else {
+        continue;
+      }
+
+      const decryptedPassword = await decryptPassword(passwordData.password, userId);
+      if (!decryptedPassword) continue;
+      const match = {
+        id: passwordData.id,
+        entryType: entryTypeOf(passwordData),
+        siteName: passwordData.siteName,
+        username: passwordData.username,
+        password: decryptedPassword,
+        url: passwordData.url,
+        category: passwordData.category,
+        notes: passwordData.notes,
+        matchType,
+        matchScore,
+        createdAt: passwordData.createdAt,
+        updatedAt: passwordData.updatedAt
+      };
+      // 同域名+同用户名去重：分数高者优先，同分取更新时间最新的一条。
+      const key = (savedDomain || domain) + '|' + normalizeUsername(passwordData.username);
+      const prev = byIdentity.get(key);
+      if (!prev || match.matchScore > prev.matchScore ||
+          (match.matchScore === prev.matchScore && byNewest(match, prev) < 0)) {
+        byIdentity.set(key, match);
       }
     }
 
-    // 按匹配度和更新时间排序
-    matches.sort((a, b) => {
-      // 首先按匹配分数排序
-      if (a.matchScore !== b.matchScore) {
-        return b.matchScore - a.matchScore;
-      }
-      // 然后按更新时间排序（最近更新的排前面）
-      return new Date(b.updatedAt) - new Date(a.updatedAt);
-    });
+    const matches = [...byIdentity.values()].sort((a, b) =>
+      b.matchScore - a.matchScore || byNewest(a, b)
+    );
 
-    return new Response(JSON.stringify({ 
-      matches: matches,
+    return new Response(JSON.stringify({
+      matches,
       total: matches.length,
       exactMatches: matches.filter(m => m.matchType === 'exact').length,
       subdomainMatches: matches.filter(m => m.matchType === 'subdomain').length,
@@ -2292,7 +2530,6 @@ async function handleAutoFill(request, env, corsHeaders) {
     }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
-
   } catch (error) {
     console.error('Auto-fill error:', error);
     return new Response(JSON.stringify({
@@ -3766,10 +4003,13 @@ function getHTML5() {
                         autocomplete="off"
                     >
                 </div>
-                <div>
+                <div style="display: flex; gap: 0.5rem; align-items: center;">
                     <select id="categoryFilter" class="filter-select">
                         <option value="">🏷️ 所有分类</option>
                     </select>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="dedupePasswords()" title="同域名+同用户名的重复账号只保留最新一条，秘钥集合不自动删除">
+                        <i class="fas fa-broom"></i> 清理重复
+                    </button>
                 </div>
             </section>
 
@@ -3822,14 +4062,14 @@ function getHTML5() {
                         <input type="text" id="siteName" class="form-control" required placeholder="例如：GitHub、OpenAI、我的服务器" autocomplete="off">
                     </div>
 
-                    <!-- 账号密码类型专属字段 -->
-                    <div id="passwordFields">
+                    <!-- 登录账号字段：账号密码类型必填；秘钥集合类型可选，用于保存该平台的登录账号密码 -->
+                    <div id="loginFields">
                     <div class="form-group">
-                        <label for="username">👤 用户名/邮箱 *</label>
+                        <label for="username" id="usernameLabel">👤 用户名/邮箱 *</label>
                         <input type="text" id="username" class="form-control" required placeholder="your@email.com" autocomplete="username">
                     </div>
                     <div class="form-group">
-                        <label for="password">🔑 密码 <span id="passwordRequiredLabel">*</span></label>
+                        <label for="password" id="passwordLabel">🔑 密码 <span id="passwordRequiredLabel">*</span></label>
                         <div class="input-group">
                             <input type="password" id="password" class="form-control" placeholder="输入密码或留空保持不变" autocomplete="new-password">
                             <div class="input-group-append">
@@ -3841,10 +4081,14 @@ function getHTML5() {
                         <small id="passwordHint" class="hidden" style="color: var(--text-secondary); margin-top: 0.5rem; display: block;">
                             编辑模式：留空表示不修改密码
                         </small>
+                        <label id="clearPasswordWrap" class="hidden" style="color: var(--text-secondary); margin-top: 0.5rem; font-size: 0.875rem;">
+                            <input type="checkbox" id="clearLoginPassword"> 清除已保存的登录密码
+                        </label>
                     </div>
-                    
-                    <!-- 密码生成器 -->
-                    <fieldset class="password-generator">
+                    </div><!-- /loginFields -->
+
+                    <!-- 密码生成器（仅账号密码类型） -->
+                    <fieldset class="password-generator" id="passwordGenerator">
                         <legend>🎲 智能密码生成器</legend>
                         <div class="generator-options">
                             <div class="form-group">
@@ -3872,7 +4116,6 @@ function getHTML5() {
                             <i class="fas fa-magic"></i> 生成强密码
                         </button>
                     </fieldset>
-                    </div><!-- /passwordFields -->
 
                     <!-- 二开：秘钥集合类型专属字段 -->
                     <div id="secretFields" style="display: none;">
@@ -4050,13 +4293,33 @@ function getHTML5() {
             const isSecret = type === 'secret';
             document.getElementById('typeBtnPassword').classList.toggle('active', !isSecret);
             document.getElementById('typeBtnSecret').classList.toggle('active', isSecret);
-            document.getElementById('passwordFields').style.display = isSecret ? 'none' : '';
+            // 用户名/密码两种类型都保留：秘钥集合时是该平台的登录账号，可选填。
             document.getElementById('secretFields').style.display = isSecret ? '' : 'none';
-            // 账号密码必填标记联动
-            const siteLabel = document.querySelector('label[for="siteName"]');
+            document.getElementById('passwordGenerator').style.display = isSecret ? 'none' : '';
+            document.getElementById('usernameLabel').textContent =
+                isSecret ? '👤 用户名/邮箱（可选，平台登录账号）' : '👤 用户名/邮箱 *';
+            document.getElementById('passwordRequiredLabel').textContent =
+                isSecret ? '（可选，平台登录密码）' : (editingPasswordId ? '' : '*');
+            document.getElementById('username').required = !isSecret;
             document.getElementById('password').required = !isSecret && !editingPasswordId;
-            const userInput = document.getElementById('username');
-            userInput.required = !isSecret;
+            document.getElementById('username').placeholder =
+                isSecret ? '该平台登录邮箱/账号，可留空' : 'your@email.com';
+            document.getElementById('password').placeholder =
+                editingPasswordId ? '留空表示不修改密码' : (isSecret ? '该平台登录密码，可留空' : '输入密码');
+            const hint = document.getElementById('passwordHint');
+            if (editingPasswordId) {
+                hint.textContent = '编辑模式：留空表示不修改密码';
+                hint.classList.remove('hidden');
+            } else if (isSecret) {
+                hint.textContent = '秘钥集合可同时保存该平台的登录账号密码，之后扩展填充时也能用；不填也可以。';
+                hint.classList.remove('hidden');
+            } else {
+                hint.classList.add('hidden');
+            }
+            if (!isSecret) {
+                document.getElementById('clearPasswordWrap').classList.add('hidden');
+                document.getElementById('clearLoginPassword').checked = false;
+            }
         }
 
         function addSecretRow(label = '', value = '', id = '') {
@@ -4342,7 +4605,7 @@ function getHTML5() {
                         'Content-Type': 'application/json',
                         'Authorization': 'Bearer ' + authToken
                     },
-                    body: JSON.stringify({ url, username })
+                    body: JSON.stringify({ url, username, entryType: currentEntryType })
                 });
                 
                 const result = await response.json();
@@ -4634,6 +4897,18 @@ function getHTML5() {
                         </div>
                     \`).join('')}
 
+                    \${password.username ? \`
+                        <div class="password-field">
+                            <label>👤 用户名/邮箱</label>
+                            <div class="value">\${password.username}</div>
+                        </div>
+                    \` : ''}
+                    \${password.password ? \`
+                        <div class="password-field">
+                            <label>🔑 登录密码</label>
+                            <div class="value" id="pwd-\${password.id}">••••••••</div>
+                        </div>
+                    \` : ''}
                     \${password.url ? \`
                         <div class="password-field">
                             <label>🔗 网址</label>
@@ -4648,6 +4923,14 @@ function getHTML5() {
                     \` : ''}
 
                     <footer class="password-actions">
+                        \${password.password ? \`
+                        <button class="btn btn-secondary btn-sm" onclick="togglePasswordDisplay('\${password.id}')" type="button" title="显示/隐藏登录密码">
+                            <i class="fas fa-eye"></i>
+                        </button>
+                        <button class="btn btn-secondary btn-sm" onclick="copyPassword('\${password.id}')" type="button" title="复制登录密码">
+                            <i class="fas fa-copy"></i>
+                        </button>
+                        \` : ''}
                         <button class="btn btn-warning btn-sm" onclick="editPassword('\${password.id}')" type="button" title="编辑">
                             <i class="fas fa-edit"></i>
                         </button>
@@ -5059,9 +5342,14 @@ function getHTML5() {
                 password.secrets.forEach(s => addSecretRow(s.label || '', '••••••••', s.id || ''));
             }
             
+            document.getElementById('clearLoginPassword').checked = false;
+            document.getElementById('clearPasswordWrap').classList.toggle(
+                'hidden', !(type === 'secret' && password.password)
+            );
+
             // 隐藏重复警告
             hideDuplicateWarning();
-            
+
             // 切换到添加密码标签页
             switchTab('add-password');
             
@@ -5072,24 +5360,48 @@ function getHTML5() {
         // 更新编辑模式UI
         function updateEditModeUI() {
             const submitBtn = document.getElementById('submitBtn');
-            const passwordRequiredLabel = document.getElementById('passwordRequiredLabel');
-            const passwordHint = document.getElementById('passwordHint');
-            const passwordField = document.getElementById('password');
-            
-            if (editingPasswordId) {
-                // 编辑模式
-                submitBtn.innerHTML = '<i class="fas fa-save"></i> 保存';
-                passwordRequiredLabel.textContent = '';
-                passwordHint.classList.remove('hidden');
-                passwordField.required = false;
-                passwordField.placeholder = '留空表示不修改密码';
-            } else {
-                // 新建模式
-                submitBtn.innerHTML = '<i class="fas fa-save"></i> 保存';
-                passwordRequiredLabel.textContent = '*';
-                passwordHint.classList.add('hidden');
-                passwordField.required = true;
-                passwordField.placeholder = '输入密码';
+            submitBtn.innerHTML = '<i class="fas fa-save"></i> 保存';
+            // 必填标记、提示文案统一由 setEntryType 按类型+编辑状态处理
+            setEntryType(currentEntryType);
+        }
+
+        // 一键清理重复：先预览数量，确认后再合并（秘钥集合不自动删除）
+        async function dedupePasswords() {
+            try {
+                const previewRes = await fetch('/api/dedupe-passwords', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + authToken
+                    },
+                    body: JSON.stringify({ dryRun: true })
+                });
+                const preview = await previewRes.json();
+                if (!previewRes.ok) throw new Error(preview.error || '预览失败');
+                if (!preview.removed) {
+                    showNotification('没有发现重复的账号记录 ✅');
+                    return;
+                }
+                const lines = (preview.groups || [])
+                    .map(g => g.domain + ' - ' + g.username + '（删除 ' + g.removedIds.length + ' 条）')
+                    .join('\n');
+                if (!confirm('将合并 ' + preview.groups.length + ' 组重复账号，删除 ' + preview.removed + ' 条多余记录，每组保留更新时间最新的一条。秘钥集合不会被删除。\n\n' + lines + '\n\n确定继续吗？')) {
+                    return;
+                }
+                const res = await fetch('/api/dedupe-passwords', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + authToken
+                    },
+                    body: JSON.stringify({ dryRun: false })
+                });
+                const result = await res.json();
+                if (!res.ok) throw new Error(result.error || '清理失败');
+                showNotification(result.message + ' ✅');
+                loadPasswords(currentPage, searchQuery, categoryFilter);
+            } catch (error) {
+                showNotification('清理重复失败: ' + error.message, 'error');
             }
         }
 
@@ -5130,14 +5442,20 @@ function getHTML5() {
                 entryType: currentEntryType
             };
 
-            // 只有在密码字段有值时才包含密码（秘钥类型始终带空密码）
+            // 秘钥集合：用户名/密码可选（平台登录账号）；编辑时密码留空保持不变，
+            // 勾选「清除已保存的登录密码」才清空。账号密码类型按原规则。
             const passwordValue = document.getElementById('password').value;
+            formData.username = formData.username.trim();
             if (currentEntryType === 'secret') {
-                formData.password = passwordValue || '';
                 formData.secrets = collectSecrets();
                 if (formData.secrets.length === 0) {
                     showNotification('请至少添加一个秘钥条目', 'warning');
                     return;
+                }
+                if (document.getElementById('clearLoginPassword').checked) {
+                    formData.clearPassword = true;
+                } else if (passwordValue || !editingPasswordId) {
+                    formData.password = passwordValue;
                 }
             } else if (passwordValue || !editingPasswordId) {
                 formData.password = passwordValue;
@@ -5188,6 +5506,8 @@ function getHTML5() {
             hideDuplicateWarning();
             // 二开：重置类型与秘钥行
             clearSecretRows();
+            document.getElementById('clearLoginPassword').checked = false;
+            document.getElementById('clearPasswordWrap').classList.add('hidden');
             setEntryType('password');
             
             // 重置UI状态

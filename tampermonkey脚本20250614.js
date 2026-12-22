@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          智能密码管理助手 Pro - Material-UI完全修复版
-// @namespace     https://www.deno.dev/
-// @version       3.1.5
+// @namespace     https://mima.fuxicun.top/
+// @version       3.1.6
 // @description   自动检测和填充密码，支持多账户切换、密码变更检测和历史记录管理。完全修复Material-UI受控组件填充问题。
 // @author        Password Manager Pro
 // @match         *://*/*
@@ -21,7 +21,7 @@
 
     // 配置
     const CONFIG = {
-        API_BASE: 'https://www.deno.dev',
+        API_BASE: 'https://mima.fuxicun.top',
         STORAGE_KEY: 'password_manager_token',
         AUTO_SAVE: true,
         AUTO_FILL: true,
@@ -98,7 +98,8 @@
                 body: JSON.stringify({
                     url: window.location.href,
                     username: username,
-                    password: password
+                    password: password,
+                    checkOnly: true
                 })
             });
 
@@ -146,6 +147,8 @@
                         await updateExistingPasswordFast(response.existing.id, preChecked.password);
                         showNotification('⚡ 密码已快速更新', 'success');
 
+                    } else if (response.wouldSave) {
+                        await executeDirectPasswordUpdate(username, credentialKey);
                     } else if (response.saved) {
                         debugLog('⚡ 新账户已快速保存');
                         showNotification('⚡ 新账户已快速保存', 'success');
@@ -1211,7 +1214,7 @@
             // 填充用户名字段
             if (usernameFields.length > 0 && username) {
                 debugLog('🔐 开始填充用户名字段...');
-                for (let i = 0; i < usernameFields.length; i++) {
+                for (let i = 0; i < Math.min(1, usernameFields.length); i++) {
                     const field = usernameFields[i];
                     debugLog(`🔐 尝试填充用户名字段 ${i + 1}:`, field);
 
@@ -1228,7 +1231,7 @@
             // 填充密码字段
             if (passwordFields.length > 0 && password) {
                 debugLog('🔐 开始填充密码字段...');
-                for (let i = 0; i < passwordFields.length; i++) {
+                for (let i = 0; i < Math.min(1, passwordFields.length); i++) {
                     const field = passwordFields[i];
                     debugLog(`🔐 尝试填充密码字段 ${i + 1}:`, field);
 
@@ -1620,7 +1623,7 @@
 
     // 检查是否是密码管理器网站
     function checkPasswordManagerSite() {
-        isPasswordManagerSite = window.location.hostname.includes('www.deno.dev') ||
+        isPasswordManagerSite = window.location.hostname === 'mima.fuxicun.top' ||
                                  window.location.hostname.includes('localhost') ||
                                  window.location.hostname.includes('127.0.0.1');
         return isPasswordManagerSite;
