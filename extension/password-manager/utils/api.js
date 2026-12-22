@@ -5,7 +5,7 @@ class PMAPI {
 
     static async getApiBase() {
         const result = await PMStorage.get(this.API_BASE_KEY, null);
-        const base = result || chrome.runtime.getManifest().default_api_base || '';
+        const base = result || 'https://mima.fuxicun.top' || '';
         return String(base).trim().replace(/\/+$/, '');
     }
 

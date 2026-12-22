@@ -46,7 +46,7 @@ class PasswordManagerBackground {
         console.log('密码管理助手 Pro 已安装');
         
         // 获取默认API地址
-        const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+        const defaultApiBase = 'https://mima.fuxicun.top';
         
         // 设置默认配置
         chrome.storage.sync.set({
@@ -222,7 +222,7 @@ class PasswordManagerBackground {
 
     async getApiBase() {
         const result = await chrome.storage.sync.get(['pm_api_base']);
-        const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+        const defaultApiBase = 'https://mima.fuxicun.top';
         return result.pm_api_base || defaultApiBase;
     }
 }

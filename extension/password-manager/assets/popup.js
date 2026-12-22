@@ -26,12 +26,12 @@ class PasswordManagerPopup {
     async loadApiBase() {
         try {
             const result = await chrome.storage.sync.get(['pm_api_base']);
-            const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+            const defaultApiBase = 'https://mima.fuxicun.top';
             this.apiBase = result.pm_api_base || defaultApiBase;
         } catch (error) {
             console.error('加载API地址失败:', error);
             // 使用默认地址作为备用
-            this.apiBase = chrome.runtime.getManifest().default_api_base;
+            this.apiBase = 'https://mima.fuxicun.top';
         }
     }
 

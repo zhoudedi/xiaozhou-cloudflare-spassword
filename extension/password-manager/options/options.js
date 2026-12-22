@@ -43,7 +43,7 @@ class PasswordManagerOptions {
     async loadApiBase() {
         try {
             const result = await chrome.storage.sync.get(['pm_api_base']);
-            const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+            const defaultApiBase = 'https://mima.fuxicun.top';
             this.apiBase = result.pm_api_base || defaultApiBase;
             document.getElementById('api-base-input').value = this.apiBase;
         } catch (error) {
@@ -148,7 +148,7 @@ class PasswordManagerOptions {
         });
 
         document.getElementById('reset-api-base-btn').addEventListener('click', () => {
-            const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+            const defaultApiBase = 'https://mima.fuxicun.top';
             document.getElementById('api-base-input').value = defaultApiBase;
         });
 
@@ -333,7 +333,7 @@ class PasswordManagerOptions {
         try {
             const data = await chrome.storage.sync.get();
             const exportData = {
-                version: '2.1.8',
+                version: '2.1.9',
                 timestamp: new Date().toISOString(),
                 data: data
             };

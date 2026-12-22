@@ -128,7 +128,7 @@ class PasswordManagerContent {
             return result;
         }
         // 从manifest获取默认值
-        const defaultApiBase = chrome.runtime.getManifest().default_api_base;
+        const defaultApiBase = 'https://mima.fuxicun.top';
         return defaultApiBase;
     }
 
