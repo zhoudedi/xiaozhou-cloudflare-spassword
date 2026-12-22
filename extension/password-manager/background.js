@@ -194,6 +194,26 @@ class PasswordManagerBackground {
                     sendResponse({ success: true });
                     break;
 
+                case 'setPendingSave':
+                    // 待确认的自动保存登录，存 session（关浏览器即清），按域名区分
+                    await this.sessionStorage().set({
+                        ['pm_pending_save_' + request.pending.hostname]: request.pending
+                    });
+                    sendResponse({ success: true });
+                    break;
+
+                case 'getPendingSave': {
+                    const key = 'pm_pending_save_' + request.hostname;
+                    const data = await this.sessionStorage().get([key]);
+                    sendResponse({ pending: data[key] || null });
+                    break;
+                }
+
+                case 'clearPendingSave':
+                    await this.sessionStorage().remove(['pm_pending_save_' + request.hostname]);
+                    sendResponse({ success: true });
+                    break;
+
                 case 'getConfig':
                     const config = await chrome.storage.sync.get(['pm_config']);
                     sendResponse({ config: config.pm_config });
@@ -221,6 +241,10 @@ class PasswordManagerBackground {
             console.error('Background message handling error:', error);
             sendResponse({ error: error.message });
         }
+    }
+
+    sessionStorage() {
+        return chrome.storage.session || chrome.storage.local;
     }
 
     async getApiBase() {

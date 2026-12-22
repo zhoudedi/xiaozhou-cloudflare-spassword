@@ -76,6 +76,7 @@ class PasswordManagerContent {
 
         this.detectLoginForms();
         this.updateButtonVisibility();
+        this.checkPendingSave();
         this.observeFormChanges();
         this.watchLoginButtonClicks();
 
@@ -1105,6 +1106,8 @@ class PasswordManagerContent {
 
     // 同一次登录（同域名+同用户名+同密码）30 秒内只保存一次；
     // submit 与按钮点击两条链路同时触发、或监听被重复绑定，都不会重复落库。
+    // 关键：提交后不立即保存，先观察登录结果——确认登录成功才保存，
+    // 密码错误/仍停留在登录表单时绝不把错密码存进密码库。
     queueAutoSave(submitData) {
         const key = `${window.location.hostname}|${submitData.username.toLowerCase()}|${submitData.password}`;
         const now = Date.now();
@@ -1112,33 +1115,124 @@ class PasswordManagerContent {
         if (now - (this.lastSaveAt.get(key) || 0) < 30000) return;
         this.saveInFlight.add(key);
         this.lastSubmittedData = submitData;
-        setTimeout(async () => {
+        // 先把待保存信息交给后台暂存（session 存储，关浏览器即清）：
+        // 传统表单登录会整页跳转、当前页面脚本被销毁，靠它在新页面继续判断。
+        chrome.runtime.sendMessage({
+            action: 'setPendingSave',
+            pending: { ...submitData, hostname: window.location.hostname, ts: Date.now() }
+        }).catch(() => {});
+        this.watchLoginOutcome(submitData, key);
+    }
+
+    // 页面出现明确的登录失败信号
+    hasLoginFailureSignal() {
+        const bodyText = document.body ? document.body.textContent : '';
+        if (/密码错误|密码不正确|密码有误|账号或密码|用户名或密码|账户名或密码|登录失败|登陆失败|登录信息不正确|账号不存在|用户不存在|验证码错误|invalid (password|credentials|username)|incorrect (password|username|credentials)|wrong password|login failed|sign[- ]?in failed|authentication failed/i.test(bodyText)) {
+            return true;
+        }
+        // 输入框被标记为校验失败
+        const invalid = document.querySelector('input[type="password"][aria-invalid="true"], input[aria-invalid="true"]');
+        if (invalid && PMCommon.isElementVisible(invalid)) return true;
+        // 可见的 alert/error 元素里有失败类文案
+        const alerts = document.querySelectorAll('[role="alert"], .error, .error-message, .login-error, .el-message--error, .ant-message-error, .toast-error');
+        for (const el of alerts) {
+            if (PMCommon.isElementVisible(el) && /错误|不正确|失败|有误|invalid|incorrect|failed|error/i.test(el.textContent || '')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    clearPendingSave() {
+        chrome.runtime.sendMessage({ action: 'clearPendingSave', hostname: window.location.hostname }).catch(() => {});
+    }
+
+    // 提交后轮询观察：登录成功（密码框消失/离开登录页）才保存；
+    // 失败信号出现、或超时后仍停留在登录表单，都不保存。
+    watchLoginOutcome(submitData, key) {
+        const startPath = window.location.pathname;
+        const startedAt = Date.now();
+        const deadline = startedAt + 8000;
+        const tick = async () => {
             try {
-                // 明显登录失败（页面出现密码错误提示）就不保存，避免存错密码。
-                const bodyText = document.body ? document.body.textContent : '';
-                if (/密码错误|密码不正确|用户名或密码|invalid password|incorrect password|login failed|登录失败/i.test(bodyText) &&
-                    PMCommon.findPasswordField(document)) {
-                    console.log('检测到登录失败提示，本次不自动保存。');
+                if (this.hasLoginFailureSignal()) {
+                    console.log('检测到登录失败，本次不自动保存。');
+                    this.clearPendingSave();
+                    this.saveInFlight.delete(key);
                     return;
                 }
-                const response = await PMAPI.detectLogin(submitData);
-                this.lastSaveAt.set(key, Date.now());
-                if (response.exists && response.identical) {
-                    // 已存在且相同，静默即可，不打扰用户。
-                } else if (response.exists && response.passwordChanged && response.shouldUpdate) {
-                    this.showPasswordChangePrompt(response.existing, submitData.password);
-                } else if (response.saved) {
-                    PMCommon.showNotification('✅ 新账户已自动保存', 'success');
-                    this.cache.matches = null;
-                    this.cache.matchesTimestamp = 0;
-                    setTimeout(() => this.checkPasswordMatches(true), 1000);
+                const passwordField = PMCommon.findPasswordField(document);
+                const leftLoginPage = window.location.pathname !== startPath;
+                // 至少观察 2 秒再认定成功，避免加载动画暂时移走表单时误判
+                if (Date.now() - startedAt >= 2000 &&
+                    (!passwordField || (leftLoginPage && !this.hasLoginFields))) {
+                    // 密码框已消失或已离开登录页，视为登录成功
+                    this.clearPendingSave();
+                    await this.performAutoSave(submitData, key);
+                    return;
                 }
+                if (Date.now() >= deadline) {
+                    console.log('提交后仍停留在登录表单，未确认登录成功，本次不自动保存。');
+                    this.clearPendingSave();
+                    this.saveInFlight.delete(key);
+                    return;
+                }
+                setTimeout(tick, 700);
             } catch (error) {
-                console.error('保存密码失败:', error);
-            } finally {
+                console.error('观察登录结果失败:', error);
                 this.saveInFlight.delete(key);
             }
-        }, 1200);
+        };
+        setTimeout(tick, 900);
+    }
+
+    // 整页跳转后的新页面：取出后台暂存的待保存登录再判断一次。
+    // 新页面已无密码框=登录成功才保存；又回到带密码框的页面=登录失败，丢弃。
+    async checkPendingSave() {
+        if (!this.isAuthenticated || this.isPasswordManagerSite) return;
+        try {
+            const resp = await chrome.runtime.sendMessage({
+                action: 'getPendingSave',
+                hostname: window.location.hostname
+            });
+            const pending = resp && resp.pending;
+            if (!pending || Date.now() - pending.ts > 90000) return;
+            // 等页面稳定一下再判断（SPA 可能先渲染登录框再跳走）
+            await new Promise(r => setTimeout(r, 1500));
+            this.clearPendingSave();
+            if (this.hasLoginFailureSignal() || PMCommon.findPasswordField(document)) {
+                console.log('跳转后仍在登录页，判定登录未成功，不自动保存。');
+                return;
+            }
+            const key = `${window.location.hostname}|${pending.username.toLowerCase()}|${pending.password}`;
+            if (this.saveInFlight.has(key)) return;
+            this.saveInFlight.add(key);
+            await this.performAutoSave(
+                { url: pending.url, username: pending.username, password: pending.password }, key);
+        } catch (error) {
+            // 后台未就绪等情况静默忽略，不影响正常使用
+        }
+    }
+
+    async performAutoSave(submitData, key) {
+        try {
+            const response = await PMAPI.detectLogin(submitData);
+            this.lastSaveAt.set(key, Date.now());
+            if (response.exists && response.identical) {
+                // 已存在且相同，静默即可，不打扰用户。
+            } else if (response.exists && response.passwordChanged && response.shouldUpdate) {
+                this.showPasswordChangePrompt(response.existing, submitData.password);
+            } else if (response.saved) {
+                PMCommon.showNotification('✅ 新账户已自动保存', 'success');
+                this.cache.matches = null;
+                this.cache.matchesTimestamp = 0;
+                setTimeout(() => this.checkPasswordMatches(true), 1000);
+            }
+        } catch (error) {
+            console.error('保存密码失败:', error);
+        } finally {
+            this.saveInFlight.delete(key);
+        }
     }
 
     showPasswordChangePrompt(existingPassword, newPassword) {

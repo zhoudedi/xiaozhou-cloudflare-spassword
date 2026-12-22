@@ -336,7 +336,7 @@ enabled = true                               # ⑧ 打开 Worker 日志
 仓库内提供两个客户端：
 
 - `tampermonkey脚本20250614.js`：油猴自动填充脚本（已指向 `mima.fuxicun.top`）。
-- `chrome扩展20250611.zip`：Chrome 扩展打包版（v2.2.1，默认系统地址 `https://mima.fuxicun.top`）。
+- `chrome扩展20250611.zip`：Chrome 扩展打包版（v2.3.0，默认系统地址 `https://mima.fuxicun.top`）。
 - `extension/password-manager/`：扩展源码，改完后重新打包 zip 即可。
 
 扩展安装：Chrome 扩展管理页开启开发者模式，加载 `extension/password-manager` 目录，或解压 zip 后加载其中的 `password-manager` 目录。系统地址也可在扩展设置页修改。
@@ -365,7 +365,7 @@ enabled = true                               # ⑧ 打开 Worker 日志
 2. **页面空白 / 报 `PASSWORD_KV is not defined`**：`wrangler.toml` 的 KV `binding` 必须是 `PASSWORD_KV`，且 id 正确；改完要重新部署。
 3. **改了后台 Secret 不生效**：Secret 改完必须重新部署（push 或 `wrangler deploy`）。
 4. **扩展检测不到账户**：确认扩展设置里的系统地址是 `https://mima.fuxicun.top` 且令牌已保存；在密码管理器页面先登录。
-6. **自动保存存了好多遍**：v2.2.1 扩展 + 最新 Worker 已修复（表单监听只绑一次、服务端幂等保存）。旧重复记录在密码管理页点「清理重复」，预览确认后合并，每组保留更新时间最新的一条。
+6. **自动保存存了好多遍**：v2.3.0 扩展 + 最新 Worker 已修复（表单监听只绑一次、服务端幂等保存）。旧重复记录在密码管理页点「清理重复」，预览确认后合并，每组保留更新时间最新的一条。
 5. **想只允许自己访问**：把你的平台数字 id（GitHub / Gitee）设为 `OAUTH_ID` Secret，其他账号登录会被拒绝。
 
 排错命令：
