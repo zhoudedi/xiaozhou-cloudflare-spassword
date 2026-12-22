@@ -1152,7 +1152,8 @@ class PasswordManagerContent {
     watchLoginOutcome(submitData, key) {
         const startPath = window.location.pathname;
         const startedAt = Date.now();
-        const deadline = startedAt + 8000;
+        const deadline = startedAt + 6000;
+        let successTicks = 0;
         const tick = async () => {
             try {
                 if (this.hasLoginFailureSignal()) {
@@ -1163,9 +1164,14 @@ class PasswordManagerContent {
                 }
                 const passwordField = PMCommon.findPasswordField(document);
                 const leftLoginPage = window.location.pathname !== startPath;
-                // 至少观察 2 秒再认定成功，避免加载动画暂时移走表单时误判
-                if (Date.now() - startedAt >= 2000 &&
-                    (!passwordField || (leftLoginPage && !this.hasLoginFields))) {
+                // 密码框连续两次检查都不在、且至少观察约 1 秒，才认定成功，
+                // 避免加载动画暂时移走表单时误判；判断比固定等 2 秒更快。
+                if (!passwordField || (leftLoginPage && !this.hasLoginFields)) {
+                    successTicks++;
+                } else {
+                    successTicks = 0;
+                }
+                if (successTicks >= 2 && Date.now() - startedAt >= 900) {
                     // 密码框已消失或已离开登录页，视为登录成功
                     this.clearPendingSave();
                     await this.performAutoSave(submitData, key);
@@ -1177,13 +1183,13 @@ class PasswordManagerContent {
                     this.saveInFlight.delete(key);
                     return;
                 }
-                setTimeout(tick, 700);
+                setTimeout(tick, 350);
             } catch (error) {
                 console.error('观察登录结果失败:', error);
                 this.saveInFlight.delete(key);
             }
         };
-        setTimeout(tick, 900);
+        setTimeout(tick, 400);
     }
 
     // 整页跳转后的新页面：取出后台暂存的待保存登录再判断一次。
