@@ -55,6 +55,7 @@ class PasswordManagerBackground {
                 AUTO_FILL: true,
                 SHOW_NOTIFICATIONS: true,
                 DETECT_PASSWORD_CHANGE: true,
+                SHOW_FLOATING_BUTTON: true,
                 DEBUG_MODE: false
             },
             'pm_button_position': { bottom: 20, right: 20 },

@@ -6,6 +6,7 @@ class PasswordManagerOptions {
             AUTO_FILL: true,
             SHOW_NOTIFICATIONS: true,
             DETECT_PASSWORD_CHANGE: true,
+            SHOW_FLOATING_BUTTON: true,
             DEBUG_MODE: false
         };
         this.apiBase = '';
@@ -91,6 +92,7 @@ class PasswordManagerOptions {
         document.getElementById('show-notifications-switch').checked = this.config.SHOW_NOTIFICATIONS;
         document.getElementById('detect-change-switch').checked = this.config.DETECT_PASSWORD_CHANGE;
         document.getElementById('debug-mode-switch').checked = this.config.DEBUG_MODE;
+        document.getElementById('show-floating-button-switch').checked = this.config.SHOW_FLOATING_BUTTON !== false;
     }
 
     async checkAuthStatus() {
@@ -200,6 +202,11 @@ class PasswordManagerOptions {
         });
 
         // 界面设置
+        document.getElementById('show-floating-button-switch').addEventListener('change', (e) => {
+            this.config.SHOW_FLOATING_BUTTON = e.target.checked;
+            this.saveConfig();
+        });
+
         document.getElementById('reset-position-btn').addEventListener('click', () => {
             this.resetButtonPosition();
         });
@@ -333,7 +340,7 @@ class PasswordManagerOptions {
         try {
             const data = await chrome.storage.sync.get();
             const exportData = {
-                version: '2.1.9',
+                version: '2.2.0',
                 timestamp: new Date().toISOString(),
                 data: data
             };

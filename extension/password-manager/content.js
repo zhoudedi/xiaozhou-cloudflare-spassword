@@ -15,7 +15,8 @@ class PasswordManagerContent {
             AUTO_SAVE: true,
             AUTO_FILL: true,
             SHOW_NOTIFICATIONS: true,
-            DETECT_PASSWORD_CHANGE: true
+            DETECT_PASSWORD_CHANGE: true,
+            SHOW_FLOATING_BUTTON: true
         };
 
         // 防重复保存：同一表单只绑一次监听；同一次登录只发一次保存请求。
@@ -58,6 +59,12 @@ class PasswordManagerContent {
 
         // 加载API基础地址
         this.apiBase = await this.getApiBase();
+
+        // 加载用户配置（自动保存/填充、浮动按钮开关等）
+        const savedConfig = await PMStorage.get('pm_config', null);
+        if (savedConfig) {
+            this.config = { ...this.config, ...savedConfig };
+        }
         
         this.checkPasswordManagerSite();
         this.authToken = await PMStorage.get(PMAPI.STORAGE_KEY, '');
@@ -84,6 +91,14 @@ class PasswordManagerContent {
 
         // 监听API地址变更
         chrome.storage.onChanged.addListener((changes, namespace) => {
+            if (namespace === 'sync' && changes.pm_config) {
+                this.config = { ...this.config, ...(changes.pm_config.newValue || {}) };
+                this.updateButtonVisibility();
+                if (this.config.SHOW_FLOATING_BUTTON === false && this.passwordManagerUI) {
+                    this.passwordManagerUI.remove();
+                    this.passwordManagerUI = null;
+                }
+            }
             if (namespace === 'sync' && changes.pm_api_base) {
                 this.apiBase = changes.pm_api_base.newValue;
                 this.checkPasswordManagerSite();
@@ -271,6 +286,10 @@ class PasswordManagerContent {
     }
 
     updateButtonVisibility() {
+        if (this.config.SHOW_FLOATING_BUTTON === false) {
+            this.hideFloatingButton();
+            return;
+        }
         if (this.isPasswordManagerSite) {
             this.showFloatingButton();
             return;
