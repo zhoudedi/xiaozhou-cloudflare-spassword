@@ -5515,8 +5515,8 @@ function getHTML5() {
                 }
                 const lines = (preview.groups || [])
                     .map(g => g.domain + ' - ' + g.username + '（删除 ' + g.removedIds.length + ' 条）')
-                    .join('\n');
-                if (!confirm('将合并 ' + preview.groups.length + ' 组重复账号，删除 ' + preview.removed + ' 条多余记录，每组保留更新时间最新的一条。秘钥集合不会被删除。\n\n' + lines + '\n\n确定继续吗？')) {
+                    .join('\\n');
+                if (!confirm('将合并 ' + preview.groups.length + ' 组重复账号，删除 ' + preview.removed + ' 条多余记录，每组保留更新时间最新的一条。秘钥集合不会被删除。\\n\\n' + lines + '\\n\\n确定继续吗？')) {
                     return;
                 }
                 const res = await fetch('/api/dedupe-passwords', {
