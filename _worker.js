@@ -46,14 +46,10 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // OAuth 回调固定在 mima.fuxicun.top（Gitee 应用注册的回调地址），
-    // 登录令牌也存该域名下。从备用域名 mima.zhoudedi.top 访问时，
-    // 登录完成后会跳回 fuxicun 域名，备用域名永远停在登录页。
-    // 因此备用域名整体 308 重定向到主域名（保留方法与请求体，API 调用不受影响）。
-    if (url.hostname === 'mima.zhoudedi.top') {
-      const target = new URL(url.pathname + url.search, 'https://mima.fuxicun.top');
-      return Response.redirect(target.toString(), 308);
-    }
+    // 双域名共用同一 Worker 与同一份数据。OAuth 回调固定在
+    // mima.fuxicun.top（Gitee 应用注册的回调地址）；从 mima.zhoudedi.top
+    // 发起登录时，回调后用一次性交接码把会话带回发起域名（见
+    // handleOAuthCallback / handleOAuthHandoff），两个域名都能独立登录使用。
 
     // 设置CORS头
     const corsHeaders = {
@@ -93,6 +89,14 @@ export default {
       
       if (path === '/api/oauth/callback') {
         return handleOAuthCallback(request, env, corsHeaders);
+      }
+
+      if (path === '/api/oauth/handoff') {
+        return handleOAuthHandoffPage(request, env, corsHeaders);
+      }
+
+      if (path === '/api/oauth/handoff/redeem') {
+        return handleOAuthHandoffRedeem(request, env, corsHeaders);
       }
       
       if (path === '/api/auth/verify') {
@@ -183,6 +187,75 @@ export default {
   }
 };
 
+// 允许登录使用的域名（双域名共用同一 Worker 与数据）
+const ALLOWED_LOGIN_HOSTS = ['mima.fuxicun.top', 'mima.zhoudedi.top'];
+
+// 跨域名登录交接页：在发起域名下用一次性交接码兑换会话令牌并存入本地
+async function handleOAuthHandoffPage(request, env, corsHeaders) {
+  const code = new URL(request.url).searchParams.get('code') || '';
+  return new Response(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>登录中</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      display: flex; justify-content: center; align-items: center; height: 100vh;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); margin: 0; }
+    .message { background: white; padding: 30px; border-radius: 15px; text-align: center;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.1); max-width: 400px; }
+  </style>
+</head>
+<body>
+  <div class="message"><h3 id="msg">✅ 登录成功，正在跳转…</h3></div>
+  <script>
+    (async () => {
+      try {
+        const resp = await fetch('/api/oauth/handoff/redeem', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: ${JSON.stringify(code)} })
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.token) throw new Error(data.error || '交接失败');
+        localStorage.setItem('authToken', data.token);
+        window.location.href = '/';
+      } catch (e) {
+        document.getElementById('msg').textContent = '❌ 登录交接失败，请返回首页重新登录';
+        setTimeout(() => { window.location.href = '/'; }, 2000);
+      }
+    })();
+  </script>
+</body>
+</html>`, { headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders } });
+}
+
+// 一次性交接码兑换：读后立即删除，过期或已用过的码一律拒绝
+async function handleOAuthHandoffRedeem(request, env, corsHeaders) {
+  if (request.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method not allowed' }),
+      { status: 405, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+  }
+  try {
+    const { code } = await request.json();
+    if (!code || typeof code !== 'string') throw new Error('missing code');
+    const key = `oauth_handoff_${code}`;
+    const stored = await env.PASSWORD_KV.get(key);
+    if (!stored) {
+      return new Response(JSON.stringify({ error: '交接码无效或已过期' }),
+        { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+    }
+    await env.PASSWORD_KV.delete(key);
+    const { sessionToken } = JSON.parse(stored);
+    return new Response(JSON.stringify({ success: true, token: sessionToken }),
+      { headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+  } catch (error) {
+    return new Response(JSON.stringify({ error: '交接失败: ' + error.message }),
+      { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+  }
+}
+
 // OAuth登录处理 - 修正版本
 async function handleOAuthLogin(request, env, corsHeaders) {
   try {
@@ -222,8 +295,12 @@ async function handleOAuthLogin(request, env, corsHeaders) {
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('state', state);
 
-    // 保存state到KV，有效期10分钟
-    await env.PASSWORD_KV.put(`oauth_state_${state}`, 'valid', { expirationTtl: 600 });
+    // 保存state到KV，有效期10分钟；同时记住发起登录的域名，
+    // 回调后把会话交接回该域名（只允许白名单内的两个域名）。
+    const requestHost = new URL(request.url).hostname;
+    const returnHost = ALLOWED_LOGIN_HOSTS.includes(requestHost) ? requestHost : null;
+    await env.PASSWORD_KV.put(`oauth_state_${state}`,
+      JSON.stringify({ returnHost }), { expirationTtl: 600 });
 
     console.log('Generated OAuth URL:', authUrl.toString());
 
@@ -377,8 +454,15 @@ async function handleOAuthCallback(request, env, corsHeaders) {
     });
   }
 
-  // 删除已使用的state
+  // 删除已使用的state，并取出发起登录的域名
   await env.PASSWORD_KV.delete(`oauth_state_${state}`);
+  let returnHost = null;
+  try {
+    const parsed = JSON.parse(storedState);
+    if (parsed && ALLOWED_LOGIN_HOSTS.includes(parsed.returnHost)) {
+      returnHost = parsed.returnHost;
+    }
+  } catch (e) { /* 旧版 state 值 'valid'，无发起域名信息 */ }
 
   try {
     console.log('Exchanging code for token...');
@@ -531,6 +615,16 @@ async function handleOAuthCallback(request, env, corsHeaders) {
     });
 
     console.log('Session created for user:', userData.username);
+
+    // 从另一个域名发起的登录：生成一次性交接码（3 分钟有效、用后即删），
+    // 跳回发起域名兑换会话令牌，避免令牌只存在回调域名下。
+    if (returnHost && returnHost !== url.hostname) {
+      const handoffCode = generateRandomString(48);
+      await env.PASSWORD_KV.put(`oauth_handoff_${handoffCode}`,
+        JSON.stringify({ sessionToken }), { expirationTtl: 180 });
+      return Response.redirect(
+        `https://${returnHost}/api/oauth/handoff?code=${handoffCode}`, 302);
+    }
 
     return new Response(`
       <!DOCTYPE html>
