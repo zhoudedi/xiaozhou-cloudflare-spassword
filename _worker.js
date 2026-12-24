@@ -4379,6 +4379,20 @@ function getHTML5() {
         </div>
     </div>
 
+    <!-- 通用确认模态框（替代原生 confirm，自动化浏览器会直接取消原生弹窗） -->
+    <div id="confirmModal" class="modal">
+        <div class="modal-content" style="max-width: 26rem;">
+            <div class="modal-header">
+                <h3>请确认</h3>
+            </div>
+            <p id="confirmModalText" style="margin-bottom: 1.5rem;"></p>
+            <div style="display: flex; gap: 0.75rem; justify-content: flex-end;">
+                <button class="btn btn-secondary" id="confirmModalCancel" type="button">取消</button>
+                <button class="btn btn-danger" id="confirmModalOk" type="button">确定删除</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 密码历史记录模态框 -->
     <div id="historyModal" class="modal">
         <div class="modal-content">
@@ -5536,9 +5550,26 @@ function getHTML5() {
             }
         }
 
+        // 通用确认弹窗（自制模态框替代原生 confirm）
+        function showConfirmModal(text) {
+            return new Promise(function (resolve) {
+                var modal = document.getElementById('confirmModal');
+                document.getElementById('confirmModalText').textContent = text;
+                modal.classList.add('show');
+                function cleanup(result) {
+                    modal.classList.remove('show');
+                    document.getElementById('confirmModalOk').onclick = null;
+                    document.getElementById('confirmModalCancel').onclick = null;
+                    resolve(result);
+                }
+                document.getElementById('confirmModalOk').onclick = function () { cleanup(true); };
+                document.getElementById('confirmModalCancel').onclick = function () { cleanup(false); };
+            });
+        }
+
         // 删除密码 - 支持分页
         async function deletePassword(passwordId) {
-            if (!confirm('🗑️ 确定要删除这个密码吗？此操作无法撤销。')) return;
+            if (!(await showConfirmModal('🗑️ 确定要删除这个密码吗？此操作无法撤销。'))) return;
             
             try {
                 const response = await fetch(\`/api/passwords/\${passwordId}\`, {
