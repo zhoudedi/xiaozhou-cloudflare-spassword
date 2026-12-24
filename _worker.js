@@ -46,6 +46,15 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // OAuth 回调固定在 mima.fuxicun.top（Gitee 应用注册的回调地址），
+    // 登录令牌也存该域名下。从备用域名 mima.zhoudedi.top 访问时，
+    // 登录完成后会跳回 fuxicun 域名，备用域名永远停在登录页。
+    // 因此备用域名整体 308 重定向到主域名（保留方法与请求体，API 调用不受影响）。
+    if (url.hostname === 'mima.zhoudedi.top') {
+      const target = new URL(url.pathname + url.search, 'https://mima.fuxicun.top');
+      return Response.redirect(target.toString(), 308);
+    }
+
     // 设置CORS头
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
