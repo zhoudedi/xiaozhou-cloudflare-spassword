@@ -2670,16 +2670,19 @@ async function verifySession(request, env) {
   // 秘钥密码直连 API：AI / 扩展 / 油猴脚本带 X-API-Password 头即可
   // 读写同一账号数据，无需先换会话令牌。失败计入登录限流。
   const apiPassword = request.headers.get('X-API-Password');
-  if (apiPassword && env.OAUTH_ID) {
-    const record = await getMasterAuthRecord(env, env.OAUTH_ID);
-    if (record) {
-      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-      if (await isMasterLoginLocked(env, env.OAUTH_ID, ip)) return null;
-      if (await verifyMasterPassword(apiPassword, record)) {
-        await clearMasterLoginFails(env, env.OAUTH_ID, ip);
-        return masterSessionUser(record, env.OAUTH_ID, 'api-password');
+  if (apiPassword) {
+    const masterUserId = await resolveMasterUserId(env);
+    if (masterUserId) {
+      const record = await getMasterAuthRecord(env, masterUserId);
+      if (record) {
+        const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+        if (await isMasterLoginLocked(env, masterUserId, ip)) return null;
+        if (await verifyMasterPassword(apiPassword, record)) {
+          await clearMasterLoginFails(env, masterUserId, ip);
+          return masterSessionUser(record, masterUserId, 'api-password');
+        }
+        await recordMasterLoginFail(env, masterUserId, ip);
       }
-      await recordMasterLoginFail(env, env.OAUTH_ID, ip);
     }
   }
   return null;
@@ -2722,6 +2725,17 @@ async function verifyMasterPassword(password, record) {
 async function getMasterAuthRecord(env, userId) {
   const raw = await env.PASSWORD_KV.get(`master_auth_${userId}`);
   return raw ? JSON.parse(raw) : null;
+}
+
+// 秘钥密码登录要定位账号：优先 OAUTH_ID 配置；没配时若 KV 里只有
+// 一条 master_auth 记录（单人使用场景），就用那一条的 userId。
+async function resolveMasterUserId(env) {
+  if (env.OAUTH_ID) return env.OAUTH_ID.toString();
+  const list = await env.PASSWORD_KV.list({ prefix: 'master_auth_' });
+  if (list.keys.length === 1) {
+    return list.keys[0].name.slice('master_auth_'.length);
+  }
+  return null;
 }
 
 function masterSessionUser(record, userId, authMethod) {
@@ -2809,28 +2823,31 @@ async function handleMasterPasswordSet(request, env, corsHeaders) {
 
 // POST /api/master-password/login  凭秘钥密码登录，返回会话令牌（7 天）
 async function handleMasterPasswordLogin(request, env, corsHeaders) {
-  if (!env.OAUTH_ID) return jsonResponse({ error: '服务端未配置授权账号' }, 500, corsHeaders);
   let body;
   try { body = await request.json(); } catch (e) { body = {}; }
   const password = typeof body.password === 'string' ? body.password : '';
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-  if (await isMasterLoginLocked(env, env.OAUTH_ID, ip)) {
+  const masterUserId = await resolveMasterUserId(env);
+  if (!masterUserId) {
+    return jsonResponse({ error: '尚未设置秘钥密码，请先用 OAuth 登录后在云备份页设置' }, 404, corsHeaders);
+  }
+  if (await isMasterLoginLocked(env, masterUserId, ip)) {
     return jsonResponse({ error: '尝试次数过多，请 15 分钟后再试' }, 429, corsHeaders);
   }
-  const record = await getMasterAuthRecord(env, env.OAUTH_ID);
+  const record = await getMasterAuthRecord(env, masterUserId);
   if (!record) {
     return jsonResponse({ error: '尚未设置秘钥密码，请先用 OAuth 登录后在云备份页设置' }, 404, corsHeaders);
   }
   if (!password || !(await verifyMasterPassword(password, record))) {
-    const fail = await recordMasterLoginFail(env, env.OAUTH_ID, ip);
+    const fail = await recordMasterLoginFail(env, masterUserId, ip);
     if (fail.lockedUntil && Date.now() < fail.lockedUntil) {
       return jsonResponse({ error: '尝试次数过多，请 15 分钟后再试' }, 429, corsHeaders);
     }
     return jsonResponse({ error: '秘钥密码不正确' }, 401, corsHeaders);
   }
-  await clearMasterLoginFails(env, env.OAUTH_ID, ip);
+  await clearMasterLoginFails(env, masterUserId, ip);
   const sessionToken = generateRandomString(64);
-  const userSession = masterSessionUser(record, env.OAUTH_ID, 'master-password');
+  const userSession = masterSessionUser(record, masterUserId, 'master-password');
   await env.PASSWORD_KV.put(`session_${sessionToken}`, JSON.stringify(userSession), {
     expirationTtl: 86400 * 7
   });
