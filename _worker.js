@@ -55,7 +55,7 @@ export default {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Password',
     };
 
     if (request.method === 'OPTIONS') {
@@ -105,6 +105,21 @@ export default {
       
       if (path === '/api/auth/logout') {
         return handleLogout(request, env, corsHeaders);
+      }
+
+      // 秘钥密码：OAuth 登录后设置，之后可凭秘钥密码登录同一账号，
+      // AI / 扩展 / 油猴脚本也可凭它调用 API（见 handleMasterPassword*）
+      if (path === '/api/master-password/login') {
+        return handleMasterPasswordLogin(request, env, corsHeaders);
+      }
+      if (path === '/api/master-password/set') {
+        return handleMasterPasswordSet(request, env, corsHeaders);
+      }
+      if (path === '/api/master-password/status') {
+        return handleMasterPasswordStatus(request, env, corsHeaders);
+      }
+      if (path === '/api/master-password' && request.method === 'DELETE') {
+        return handleMasterPasswordDelete(request, env, corsHeaders);
       }
       
       if (path.startsWith('/api/passwords')) {
@@ -606,7 +621,8 @@ async function handleOAuthCallback(request, env, corsHeaders) {
       nickname: userData.nickname || userData.username,
       email: userData.email || '',
       avatar: userData.avatar_template || 'https://yanxuan.nosdn.127.net/233a2a8170847d3287ec058c51cf60a9.jpg',
-      loginAt: new Date().toISOString()
+      loginAt: new Date().toISOString(),
+      authMethod: 'oauth'
     };
 
     // 保存会话，有效期7天
@@ -772,42 +788,19 @@ async function handleOAuthCallback(request, env, corsHeaders) {
 
 // 验证登录状态
 async function handleAuthVerify(request, env, corsHeaders) {
-  const token = request.headers.get('Authorization')?.replace('Bearer ', '');
-
-  if (!token) {
-    return new Response(JSON.stringify({ authenticated: false }), {
-      headers: { 'Content-Type': 'application/json', ...corsHeaders }
-    });
-  }
-
-  const session = await env.PASSWORD_KV.get(`session_${token}`);
-
-  if (session) {
-    const userData = JSON.parse(session);
-
-    // 检查用户授权
-    if (env.OAUTH_ID && userData.userId !== env.OAUTH_ID) {
-      return new Response(JSON.stringify({ 
-        authenticated: false,
-        error: 'Unauthorized user'
-      }), {
-        headers: { 'Content-Type': 'application/json', ...corsHeaders }
-      });
-    }
-
-    return new Response(JSON.stringify({ 
-      authenticated: true, 
-      user: userData 
+  const userData = await verifySession(request, env);
+  if (userData) {
+    return new Response(JSON.stringify({
+      authenticated: true,
+      user: userData
     }), {
       headers: { 'Content-Type': 'application/json', ...corsHeaders }
     });
   }
-
   return new Response(JSON.stringify({ authenticated: false }), {
     headers: { 'Content-Type': 'application/json', ...corsHeaders }
   });
 }
-
 // 获取用户信息API
 async function handleGetUser(request, env, corsHeaders) {
   const session = await verifySession(request, env);
@@ -2662,20 +2655,216 @@ async function handleAutoFill(request, env, corsHeaders) {
 // 工具函数
 async function verifySession(request, env) {
   const token = request.headers.get('Authorization')?.replace('Bearer ', '');
-  if (!token) return null;
-
-  const session = await env.PASSWORD_KV.get(`session_${token}`);
-  if (!session) return null;
-
-  const userData = JSON.parse(session);
-
-  // 检查用户授权
-  if (env.OAUTH_ID && userData.userId !== env.OAUTH_ID) {
-    return null;
+  if (token) {
+    const session = await env.PASSWORD_KV.get(`session_${token}`);
+    if (session) {
+      const userData = JSON.parse(session);
+      // 检查用户授权
+      if (env.OAUTH_ID && userData.userId !== env.OAUTH_ID) {
+        return null;
+      }
+      return userData;
+    }
   }
 
-  return userData;
+  // 秘钥密码直连 API：AI / 扩展 / 油猴脚本带 X-API-Password 头即可
+  // 读写同一账号数据，无需先换会话令牌。失败计入登录限流。
+  const apiPassword = request.headers.get('X-API-Password');
+  if (apiPassword && env.OAUTH_ID) {
+    const record = await getMasterAuthRecord(env, env.OAUTH_ID);
+    if (record) {
+      const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+      if (await isMasterLoginLocked(env, env.OAUTH_ID, ip)) return null;
+      if (await verifyMasterPassword(apiPassword, record)) {
+        await clearMasterLoginFails(env, env.OAUTH_ID, ip);
+        return masterSessionUser(record, env.OAUTH_ID, 'api-password');
+      }
+      await recordMasterLoginFail(env, env.OAUTH_ID, ip);
+    }
+  }
+  return null;
 }
+
+// ===== 秘钥密码（主密码）=====
+// 用途：OAuth 账号哪天登不了时，凭秘钥密码仍可登录同一账号管理全部
+// 数据；AI / 扩展 / 油猴脚本也可凭它调用 API 读写。
+// 存储：KV master_auth_<userId> 只存 PBKDF2 哈希 + 盐 + 资料快照，
+// 不存明文。登录失败按 IP 限流（5 次锁 15 分钟）。
+const MASTER_PBKDF2_ITERATIONS = 100000;
+const MASTER_MIN_LENGTH = 10;
+
+function bytesToBase64(bytes) {
+  return btoa(String.fromCharCode(...bytes));
+}
+function base64ToBytes(b64) {
+  return new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)));
+}
+
+async function hashMasterPassword(password, saltBytes, iterations) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' }, key, 256);
+  return new Uint8Array(bits);
+}
+
+async function verifyMasterPassword(password, record) {
+  if (!password || !record || !record.salt || !record.hash) return false;
+  const actual = await hashMasterPassword(
+    password, base64ToBytes(record.salt), record.iterations || MASTER_PBKDF2_ITERATIONS);
+  const expected = base64ToBytes(record.hash);
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
+  return diff === 0;
+}
+
+async function getMasterAuthRecord(env, userId) {
+  const raw = await env.PASSWORD_KV.get(`master_auth_${userId}`);
+  return raw ? JSON.parse(raw) : null;
+}
+
+function masterSessionUser(record, userId, authMethod) {
+  return {
+    userId: userId.toString(),
+    username: record.username || '',
+    nickname: record.nickname || record.username || '',
+    email: record.email || '',
+    avatar: record.avatar || 'https://yanxuan.nosdn.127.net/233a2a8170847d3287ec058c51cf60a9.jpg',
+    loginAt: new Date().toISOString(),
+    authMethod
+  };
+}
+
+async function masterFailKey(env, userId, ip) {
+  const digest = await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(`${userId}|${ip}`));
+  const hex = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  return `master_fail_${hex.slice(0, 32)}`;
+}
+
+async function isMasterLoginLocked(env, userId, ip) {
+  const raw = await env.PASSWORD_KV.get(await masterFailKey(env, userId, ip));
+  if (!raw) return false;
+  const data = JSON.parse(raw);
+  return !!(data.lockedUntil && Date.now() < data.lockedUntil);
+}
+
+async function recordMasterLoginFail(env, userId, ip) {
+  const key = await masterFailKey(env, userId, ip);
+  const raw = await env.PASSWORD_KV.get(key);
+  const now = Date.now();
+  let data = raw ? JSON.parse(raw) : { count: 0, firstAt: now };
+  if (now - data.firstAt > 15 * 60 * 1000) data = { count: 0, firstAt: now };
+  data.count += 1;
+  if (data.count >= 5) data.lockedUntil = now + 15 * 60 * 1000;
+  await env.PASSWORD_KV.put(key, JSON.stringify(data), { expirationTtl: 1800 });
+  return data;
+}
+
+async function clearMasterLoginFails(env, userId, ip) {
+  await env.PASSWORD_KV.delete(await masterFailKey(env, userId, ip));
+}
+
+function jsonResponse(data, status, corsHeaders) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...corsHeaders }
+  });
+}
+
+// POST /api/master-password/set  登录状态下设置/修改秘钥密码
+// 已设置过时：OAuth 登录会话可直接改；秘钥密码会话必须带 currentPassword。
+async function handleMasterPasswordSet(request, env, corsHeaders) {
+  const session = await verifySession(request, env);
+  if (!session) return jsonResponse({ error: '未授权' }, 401, corsHeaders);
+  let body;
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (password.length < MASTER_MIN_LENGTH) {
+    return jsonResponse({ error: '秘钥密码至少 ' + MASTER_MIN_LENGTH + ' 位，建议 12 位以上并混用大小写、数字和符号' }, 400, corsHeaders);
+  }
+  const existing = await getMasterAuthRecord(env, session.userId);
+  if (existing && session.authMethod && session.authMethod !== 'oauth') {
+    const ok = await verifyMasterPassword(body.currentPassword || '', existing);
+    if (!ok) return jsonResponse({ error: '当前秘钥密码不正确' }, 403, corsHeaders);
+  }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await hashMasterPassword(password, salt, MASTER_PBKDF2_ITERATIONS);
+  const now = new Date().toISOString();
+  const record = {
+    salt: bytesToBase64(salt),
+    hash: bytesToBase64(hash),
+    iterations: MASTER_PBKDF2_ITERATIONS,
+    username: session.username || '',
+    nickname: session.nickname || '',
+    email: session.email || '',
+    avatar: session.avatar || '',
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now
+  };
+  await env.PASSWORD_KV.put(`master_auth_${session.userId}`, JSON.stringify(record));
+  return jsonResponse({ success: true, updatedAt: now }, 200, corsHeaders);
+}
+
+// POST /api/master-password/login  凭秘钥密码登录，返回会话令牌（7 天）
+async function handleMasterPasswordLogin(request, env, corsHeaders) {
+  if (!env.OAUTH_ID) return jsonResponse({ error: '服务端未配置授权账号' }, 500, corsHeaders);
+  let body;
+  try { body = await request.json(); } catch (e) { body = {}; }
+  const password = typeof body.password === 'string' ? body.password : '';
+  const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+  if (await isMasterLoginLocked(env, env.OAUTH_ID, ip)) {
+    return jsonResponse({ error: '尝试次数过多，请 15 分钟后再试' }, 429, corsHeaders);
+  }
+  const record = await getMasterAuthRecord(env, env.OAUTH_ID);
+  if (!record) {
+    return jsonResponse({ error: '尚未设置秘钥密码，请先用 OAuth 登录后在云备份页设置' }, 404, corsHeaders);
+  }
+  if (!password || !(await verifyMasterPassword(password, record))) {
+    const fail = await recordMasterLoginFail(env, env.OAUTH_ID, ip);
+    if (fail.lockedUntil && Date.now() < fail.lockedUntil) {
+      return jsonResponse({ error: '尝试次数过多，请 15 分钟后再试' }, 429, corsHeaders);
+    }
+    return jsonResponse({ error: '秘钥密码不正确' }, 401, corsHeaders);
+  }
+  await clearMasterLoginFails(env, env.OAUTH_ID, ip);
+  const sessionToken = generateRandomString(64);
+  const userSession = masterSessionUser(record, env.OAUTH_ID, 'master-password');
+  await env.PASSWORD_KV.put(`session_${sessionToken}`, JSON.stringify(userSession), {
+    expirationTtl: 86400 * 7
+  });
+  return jsonResponse({ success: true, token: sessionToken, sessionToken, user: userSession }, 200, corsHeaders);
+}
+
+// GET /api/master-password/status  登录状态下查是否已设置
+async function handleMasterPasswordStatus(request, env, corsHeaders) {
+  const session = await verifySession(request, env);
+  if (!session) return jsonResponse({ error: '未授权' }, 401, corsHeaders);
+  const record = await getMasterAuthRecord(env, session.userId);
+  return jsonResponse({
+    set: !!record,
+    updatedAt: record ? record.updatedAt : null,
+    authMethod: session.authMethod || 'oauth'
+  }, 200, corsHeaders);
+}
+
+// DELETE /api/master-password  吊销秘钥密码（OAuth 会话或带 currentPassword）
+async function handleMasterPasswordDelete(request, env, corsHeaders) {
+  const session = await verifySession(request, env);
+  if (!session) return jsonResponse({ error: '未授权' }, 401, corsHeaders);
+  const existing = await getMasterAuthRecord(env, session.userId);
+  if (!existing) return jsonResponse({ success: true, set: false }, 200, corsHeaders);
+  if (session.authMethod && session.authMethod !== 'oauth') {
+    let body;
+    try { body = await request.json(); } catch (e) { body = {}; }
+    const ok = await verifyMasterPassword(body.currentPassword || '', existing);
+    if (!ok) return jsonResponse({ error: '当前秘钥密码不正确' }, 403, corsHeaders);
+  }
+  await env.PASSWORD_KV.delete(`master_auth_${session.userId}`);
+  return jsonResponse({ success: true, set: false }, 200, corsHeaders);
+}
+
 
 async function encryptPassword(password, userId) {
   const key = await crypto.subtle.importKey(
@@ -4071,6 +4260,16 @@ function getHTML5() {
                 <i class="fas fa-sign-in-alt"></i>
                 开始使用 OAuth 登录
             </button>
+
+            <div style="margin: 1.25rem 0 0.75rem; color: var(--text-secondary); font-size: 0.9rem;">— 或使用秘钥密码登录 —</div>
+            <div style="display: flex; flex-direction: column; gap: 0.75rem;">
+                <input type="password" id="masterPasswordInput" class="form-control" placeholder="输入秘钥密码" autocomplete="current-password">
+                <button id="masterLoginBtn" class="btn btn-secondary btn-lg" type="button">
+                    <i class="fas fa-key"></i>
+                    使用秘钥密码登录
+                </button>
+                <small style="color: var(--text-secondary);">秘钥密码需先用 OAuth 登录后在「云备份」页设置；OAuth 账号无法登录时可用它进入同一账号。</small>
+            </div>
             
             <!-- 二开仓库链接 -->
             <div class="github-link">
@@ -4290,6 +4489,32 @@ function getHTML5() {
 
         <!-- 云备份标签页 -->
         <div id="backup-tab" class="tab-content">
+            <!-- 秘钥密码 -->
+            <div class="form-section" style="margin-bottom: 1.5rem;">
+                <h2 style="margin-bottom: 1rem; color: var(--text-primary);">🔐 秘钥密码</h2>
+                <p id="masterPasswordStatus" style="color: var(--text-secondary); margin-bottom: 1rem;">正在查询设置状态…</p>
+                <div class="form-group">
+                    <label for="masterCurrentPassword">当前秘钥密码（修改/吊销时填写，OAuth 登录可不填）</label>
+                    <input type="password" id="masterCurrentPassword" class="form-control" placeholder="当前秘钥密码" autocomplete="current-password">
+                </div>
+                <div class="form-group">
+                    <label for="masterNewPassword">新秘钥密码（至少 10 位，建议 12 位以上）</label>
+                    <input type="password" id="masterNewPassword" class="form-control" placeholder="设置秘钥密码" autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                    <label for="masterConfirmPassword">再次输入新秘钥密码</label>
+                    <input type="password" id="masterConfirmPassword" class="form-control" placeholder="再次输入" autocomplete="new-password">
+                </div>
+                <div class="flex gap-3 mt-4">
+                    <button class="btn btn-primary" onclick="setMasterPassword()" type="button">
+                        <i class="fas fa-save"></i> 设置/修改秘钥密码
+                    </button>
+                    <button class="btn btn-danger" onclick="deleteMasterPassword()" type="button">
+                        <i class="fas fa-trash"></i> 吊销秘钥密码
+                    </button>
+                </div>
+                <small style="color: var(--text-secondary); margin-top: 0.75rem; display: block;">设置后：登录页可用秘钥密码登录同一账号；AI、浏览器扩展、油猴脚本可凭它调用 API 读写。服务端只存哈希不存明文，忘记只能用 OAuth 登录后重设，请妥善保管。</small>
+            </div>
             <!-- WebDAV配置 -->
             <div class="form-section">
                 <h2 style="margin-bottom: 1.5rem; color: var(--text-primary);">☁️ WebDAV 云备份配置</h2>
@@ -4610,6 +4835,10 @@ function getHTML5() {
             });
             document.getElementById('passwordForm').addEventListener('submit', handlePasswordSubmit);
             document.getElementById('oauthLoginBtn').addEventListener('click', handleOAuthLogin);
+            document.getElementById('masterLoginBtn').addEventListener('click', handleMasterLogin);
+            document.getElementById('masterPasswordInput').addEventListener('keypress', function(e) {
+                if (e.key === 'Enter') handleMasterLogin();
+            });
             
             // 添加重复检查监听器
             document.getElementById('url').addEventListener('blur', checkForDuplicates);
@@ -4799,6 +5028,7 @@ function getHTML5() {
             if (tabName === 'passwords') {
                 loadPasswords(1);
             } else if (tabName === 'backup') {
+                loadMasterPasswordStatus();
                 loadWebDAVConfig();
             } else if (tabName === 'add-password') {
                 loadCategories();
@@ -4845,6 +5075,114 @@ function getHTML5() {
                 
                 button.innerHTML = originalText;
                 button.disabled = false;
+            }
+        }
+
+        // 秘钥密码登录
+        async function handleMasterLogin() {
+            const input = document.getElementById('masterPasswordInput');
+            const button = document.getElementById('masterLoginBtn');
+            const password = input.value;
+            if (!password) {
+                showNotification('请输入秘钥密码', 'warning');
+                return;
+            }
+            const originalText = button.innerHTML;
+            try {
+                button.innerHTML = '<div class="loading"></div> 正在登录...';
+                button.disabled = true;
+                const response = await fetch('/api/master-password/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: password })
+                });
+                const data = await response.json();
+                if (!response.ok || !data.token) {
+                    throw new Error(data.error || '登录失败');
+                }
+                authToken = data.token;
+                localStorage.setItem('authToken', authToken);
+                currentUser = data.user;
+                input.value = '';
+                showNotification('秘钥密码登录成功 ✅');
+                showMainApp();
+                loadData();
+            } catch (error) {
+                showNotification('登录失败: ' + error.message, 'error');
+            } finally {
+                button.innerHTML = originalText;
+                button.disabled = false;
+            }
+        }
+
+        async function loadMasterPasswordStatus() {
+            const el = document.getElementById('masterPasswordStatus');
+            if (!el) return;
+            try {
+                const response = await fetch('/api/master-password/status', {
+                    headers: { 'Authorization': 'Bearer ' + authToken }
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || '查询失败');
+                el.textContent = data.set
+                    ? '已设置秘钥密码（更新于 ' + new Date(data.updatedAt).toLocaleString() + '），可用它登录和调用 API。'
+                    : '尚未设置秘钥密码。设置后，OAuth 账号无法登录时仍可进入本账号。';
+            } catch (error) {
+                el.textContent = '状态查询失败：' + error.message;
+            }
+        }
+
+        async function setMasterPassword() {
+            const current = document.getElementById('masterCurrentPassword').value;
+            const password = document.getElementById('masterNewPassword').value;
+            const confirmPassword = document.getElementById('masterConfirmPassword').value;
+            if (password.length < 10) {
+                showNotification('秘钥密码至少 10 位', 'warning');
+                return;
+            }
+            if (password !== confirmPassword) {
+                showNotification('两次输入的新秘钥密码不一致', 'warning');
+                return;
+            }
+            try {
+                const response = await fetch('/api/master-password/set', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + authToken
+                    },
+                    body: JSON.stringify({ password: password, currentPassword: current })
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || '设置失败');
+                document.getElementById('masterCurrentPassword').value = '';
+                document.getElementById('masterNewPassword').value = '';
+                document.getElementById('masterConfirmPassword').value = '';
+                showNotification('秘钥密码已设置 ✅ 请妥善保管，忘记只能用 OAuth 登录后重设');
+                loadMasterPasswordStatus();
+            } catch (error) {
+                showNotification('设置失败: ' + error.message, 'error');
+            }
+        }
+
+        async function deleteMasterPassword() {
+            if (!confirm('确定吊销秘钥密码吗？吊销后将不能再用它登录和调用 API。')) return;
+            try {
+                const response = await fetch('/api/master-password', {
+                    method: 'DELETE',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + authToken
+                    },
+                    body: JSON.stringify({ currentPassword: document.getElementById('masterCurrentPassword').value })
+                });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || '吊销失败');
+                document.getElementById('masterCurrentPassword').value = '';
+                showNotification('秘钥密码已吊销');
+                loadMasterPasswordStatus();
+            } catch (error) {
+                showNotification('吊销失败: ' + error.message, 'error');
             }
         }
 

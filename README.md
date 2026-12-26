@@ -38,6 +38,7 @@
 - **自动填充**（油猴脚本 / Chrome 扩展）：登录页自动识别表单（含无 form 的 SPA 登录页）、智能匹配账户、一键填充、密码变更检测。保存是幂等的：同一域名+同一用户名只保留一条，重复/并发提交不会再存多遍；已有重复可在密码管理页点「清理重复」一键合并（秘钥集合不自动删除）。
 - **WebDAV 云备份**：支持坚果云 / NextCloud 等，AES-GCM 加密备份，自动去重恢复。
 - **OAuth 登录 + 用户隔离**：支持 GitHub / Gitee 登录（当前用 Gitee），每个账户的数据按 userId 隔离；可选 `OAUTH_ID` 锁定单一账号访问。
+- **🔐 秘钥密码（二开新增）**：OAuth 登录后在「云备份」页设置一个秘钥密码（服务端只存 PBKDF2 哈希、不存明文，登录失败按 IP 限流 5 次锁 15 分钟）。之后登录页可用秘钥密码登录同一账号管理全部数据，OAuth 账号无法登录时也不丢访问权；AI / 浏览器扩展 / 油猴脚本可凭它调用 API 读写（`POST /api/master-password/login` 换会话令牌，或请求头带 `X-API-Password: <秘钥密码>` 直连任意 API）。忘记秘钥密码只能用 OAuth 登录后重设。
 
 ## 部署前须知
 
@@ -335,8 +336,8 @@ enabled = true                               # ⑧ 打开 Worker 日志
 
 仓库内提供两个客户端：
 
-- `tampermonkey脚本20250614.js`：油猴自动填充脚本（已指向 `mima.fuxicun.top`）。
-- `chrome扩展20250611.zip`：Chrome 扩展打包版（v2.3.1，默认系统地址 `https://mima.fuxicun.top`）。
+- `tampermonkey脚本20250614.js`：油猴自动填充脚本 v3.2.0（已指向 `mima.fuxicun.top`，菜单「🔐 秘钥密码登录」可凭秘钥密码换令牌）。
+- `chrome扩展20250611.zip`：Chrome 扩展打包版（v2.4.0，设置页支持秘钥密码登录，默认系统地址 `https://mima.fuxicun.top`）。
 - `extension/password-manager/`：扩展源码，改完后重新打包 zip 即可。
 
 扩展安装：Chrome 扩展管理页开启开发者模式，加载 `extension/password-manager` 目录，或解压 zip 后加载其中的 `password-manager` 目录。系统地址也可在扩展设置页修改。

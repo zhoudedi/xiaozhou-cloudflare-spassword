@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          智能密码管理助手 Pro - Material-UI完全修复版
 // @namespace     https://mima.fuxicun.top/
-// @version       3.1.6
+// @version       3.2.0
 // @description   自动检测和填充密码，支持多账户切换、密码变更检测和历史记录管理。完全修复Material-UI受控组件填充问题。
 // @author        Password Manager Pro
 // @match         *://*/*
@@ -3571,6 +3571,28 @@
                 floatingButton.style.top = 'auto';
             }
             showNotification('📍 按钮位置已重置', 'info');
+        });
+
+        GM_registerMenuCommand('🔐 秘钥密码登录', async () => {
+            const password = prompt('请输入密码管理器的秘钥密码（在密码管理器「云备份」页设置）:');
+            if (!password) return;
+            try {
+                const data = await makeRequest('/api/master-password/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password })
+                });
+                if (!data.token) {
+                    throw new Error(data.error || '登录失败');
+                }
+                authToken = data.token;
+                GM_setValue(CONFIG.STORAGE_KEY, data.token);
+                authVerified = false;
+                verifyAuth();
+                showNotification('✅ 秘钥密码登录成功', 'success');
+            } catch (error) {
+                showNotification('❌ ' + error.message, 'error');
+            }
         });
 
         GM_registerMenuCommand('⚙️ 设置令牌', () => {

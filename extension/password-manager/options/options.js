@@ -175,6 +175,10 @@ class PasswordManagerOptions {
             this.clearToken();
         });
 
+        document.getElementById('master-login-btn').addEventListener('click', () => {
+            this.masterLogin();
+        });
+
         // 功能设置
         document.getElementById('auto-save-switch').addEventListener('change', (e) => {
             this.config.AUTO_SAVE = e.target.checked;
@@ -298,6 +302,32 @@ class PasswordManagerOptions {
         }
     }
 
+    async masterLogin() {
+        const input = document.getElementById('master-password-input');
+        const password = input.value;
+        if (!password) {
+            this.showNotification('请输入秘钥密码', 'error');
+            return;
+        }
+        try {
+            const response = await fetch(`${this.apiBase}/api/master-password/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ password })
+            });
+            const data = await response.json();
+            if (!response.ok || !data.token) {
+                throw new Error(data.error || '登录失败');
+            }
+            await chrome.storage.sync.set({ 'password_manager_token': data.token });
+            input.value = '';
+            this.updateAuthStatus(true, data.user);
+            this.showNotification('✅ 秘钥密码登录成功', 'success');
+        } catch (error) {
+            this.showNotification('❌ ' + error.message, 'error');
+        }
+    }
+
     toggleTokenVisibility() {
         const input = document.getElementById('token-input');
         const button = document.getElementById('toggle-token-btn');
@@ -340,7 +370,7 @@ class PasswordManagerOptions {
         try {
             const data = await chrome.storage.sync.get();
             const exportData = {
-                version: '2.3.1',
+                version: '2.4.0',
                 timestamp: new Date().toISOString(),
                 data: data
             };
